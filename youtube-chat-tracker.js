@@ -1,5 +1,5 @@
 // youtube-chat-tracker.js
-// Streams YouTube Live Chat events into your Express + Socket.IO toteboard & recap state
+// Complete YouTube Live Chat streamer & supporter/recap tracker with automatic OAuth2 token refresh
 
 const GREETING_REGEX =
   /^(hi+|hey+|hello+|yo+|sup+|what'?s up|good (morning|afternoon|evening|night)|rollin'?|we'?re rollin'?|o7|👋|🙌)\b/i;
@@ -8,7 +8,7 @@ function createYouTubeChatTracker({
   getToteboardState,
   saveToteboardState,
   io,
-  apiKey = process.env.YOUTUBE_API_KEY,
+  apiKey = process.env.YOUTUBE_API_KEY || '',
   accessToken = process.env.YOUTUBE_OAUTH_ACCESS_TOKEN || ''
 }) {
   let activeLiveChatId = null;
@@ -16,6 +16,10 @@ function createYouTubeChatTracker({
   let abortController = null;
   let reconnectTimer = null;
   let isRunning = false;
+
+  // OAuth2 token cache (refreshed automatically via YOUTUBE_REFRESH_TOKEN)
+  let cachedAccessToken = accessToken || '';
+  let tokenExpiresAt = 0;
 
   // Track giftEvent combo updates by message.id so combo increments replace rather than double-add
   const giftComboByMessageId = new Map();
@@ -30,6 +34,44 @@ function createYouTubeChatTracker({
     gifted: new Map(),
     jewels: new Map()
   };
+
+  async function getAuthHeaders() {
+    const clientId = process.env.YOUTUBE_CLIENT_ID;
+    const clientSecret = process.env.YOUTUBE_CLIENT_SECRET;
+    const refreshToken = process.env.YOUTUBE_REFRESH_TOKEN;
+
+    if (!clientId || !clientSecret || !refreshToken) {
+      return cachedAccessToken ? { Authorization: `Bearer ${cachedAccessToken}` } : {};
+    }
+
+    if (!cachedAccessToken || Date.now() >= tokenExpiresAt - 60_000) {
+      const res = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: refreshToken,
+          grant_type: 'refresh_token'
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok || !data.access_token) {
+        throw new Error(`YouTube OAuth refresh failed: ${JSON.stringify(data)}`);
+      }
+
+      cachedAccessToken = data.access_token;
+      tokenExpiresAt = Date.now() + Number(data.expires_in || 3600) * 1000;
+    }
+
+    return { Authorization: `Bearer ${cachedAccessToken}` };
+  }
+
+  function invalidateAccessToken() {
+    cachedAccessToken = '';
+    tokenExpiresAt = 0;
+  }
 
   function getOrCreateViewer(channelId, displayName = 'Viewer') {
     const safeId = String(channelId || displayName || 'unknown');
@@ -121,7 +163,7 @@ function createYouTubeChatTracker({
     return broadcastState(true);
   }
 
-  // Record SE or manual adjustments without double-counting when backend already owns the event
+  // Record SE widget or manual adjustments
   async function recordDonationAdjustment({ type, amount, donor = 'Supporter', giftedCount = 0 }) {
     const state = getToteboardState();
     const numAmount = parseFloat(amount) || 0;
@@ -270,13 +312,24 @@ function createYouTubeChatTracker({
     const url = new URL('https://www.googleapis.com/youtube/v3/videos');
     url.searchParams.set('part', 'liveStreamingDetails');
     url.searchParams.set('id', cleanId);
-    if (apiKey) url.searchParams.set('key', apiKey);
 
-    const headers = {};
-    if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+    const headers = await getAuthHeaders();
+    if (!headers.Authorization && apiKey) {
+      url.searchParams.set('key', apiKey);
+    }
 
-    const res = await fetch(url.toString(), { headers });
+    let res = await fetch(url.toString(), { headers });
+    if (res.status === 401) {
+      invalidateAccessToken();
+      const retryHeaders = await getAuthHeaders();
+      res = await fetch(url.toString(), { headers: retryHeaders });
+    }
+
     const data = await res.json();
+    if (!res.ok) {
+      throw new Error(`YouTube videos.list error (${res.status}): ${JSON.stringify(data)}`);
+    }
+
     const chatId = data?.items?.[0]?.liveStreamingDetails?.activeLiveChatId;
     if (!chatId) {
       throw new Error('No activeLiveChatId found for this broadcast');
@@ -287,25 +340,31 @@ function createYouTubeChatTracker({
   async function streamLoop() {
     while (isRunning && activeLiveChatId) {
       abortController = new AbortController();
-      const url = new URL('https://youtube.googleapis.com/youtube/v3/liveChat/messages/stream');
-      url.searchParams.set('liveChatId', activeLiveChatId);
-      url.searchParams.set('part', 'id,snippet,authorDetails');
-      url.searchParams.set('maxResults', '500');
-      if (nextPageToken) {
-        url.searchParams.set('pageToken', nextPageToken);
-      }
-      if (apiKey) {
-        url.searchParams.set('key', apiKey);
-      }
-
-      const headers = {};
-      if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
 
       try {
+        const headers = await getAuthHeaders();
+        const url = new URL('https://youtube.googleapis.com/youtube/v3/liveChat/messages/stream');
+        url.searchParams.set('liveChatId', activeLiveChatId);
+        url.searchParams.set('part', 'id,snippet,authorDetails');
+        url.searchParams.set('maxResults', '500');
+        if (nextPageToken) {
+          url.searchParams.set('pageToken', nextPageToken);
+        }
+        if (!headers.Authorization && apiKey) {
+          url.searchParams.set('key', apiKey);
+        }
+
         const res = await fetch(url.toString(), {
           headers,
           signal: abortController.signal
         });
+
+        if (res.status === 401) {
+          console.warn('[YT Chat Stream] 401 Unauthorized — refreshing OAuth token...');
+          invalidateAccessToken();
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
 
         if (!res.ok) {
           const errText = await res.text();
