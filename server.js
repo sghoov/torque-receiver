@@ -9,6 +9,7 @@ const io = require('socket.io')(http, {
 });
 const { Dropbox } = require('dropbox');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { createYouTubeChatTracker } = require('./youtube-chat-tracker');
 
 // Middleware for JSON/base64 payload support
 app.use(express.json({ limit: '20mb' }));
@@ -85,12 +86,12 @@ async function copyDropboxLogo(sourceLogoFilename) {
     }
 }
 
-// Helper to safely fetch shift_stats.json using Buffer parsing
-async function getShiftStatsFromDropbox() {
-    let defaultStats = { 
-        app_tips: "0.00", 
-        stream_tips: "0.00", 
+function getDefaultStats() {
+    return {
+        app_tips: "0.00",
+        stream_tips: "0.00",
         other_donations: "0.00",
+        shortcut_donations: 0,
         superchats: "0.00",
         jewels: 0,
         members: 0,
@@ -98,8 +99,13 @@ async function getShiftStatsFromDropbox() {
         shift_start_subs: null,
         grand_total: "0.00",
         total_miles: "0.0",
-        offer_history: [] 
+        offer_history: []
     };
+}
+
+// Helper to safely fetch shift_stats.json using Buffer parsing
+async function getShiftStatsFromDropbox() {
+    const defaultStats = getDefaultStats();
     try {
         const fileDownload = await dbx.filesDownload({ path: '/shift_stats.json' });
         
@@ -115,6 +121,7 @@ async function getShiftStatsFromDropbox() {
         if (!stats.total_miles) stats.total_miles = "0.0";
         if (!stats.app_tips) stats.app_tips = "0.00";
         if (!stats.other_donations) stats.other_donations = "0.00";
+        if (stats.shortcut_donations === undefined) stats.shortcut_donations = parseFloat(stats.other_donations || 0) || 0;
         if (!stats.superchats) stats.superchats = "0.00";
         if (stats.jewels === undefined) stats.jewels = 0;
         if (stats.members === undefined) stats.members = 0;
@@ -179,6 +186,61 @@ let lastKnownRawMiles = 0.0;
 let currentLat = 37.6017; 
 let currentLon = -122.4868;
 
+// IN-MEMORY SUPPORT & TOTEBOARD STATE (HYDRATED FROM DROPBOX)
+let cachedShiftStats = getDefaultStats();
+let toteboardState = {
+    shortcut_donations: 0,
+    superchats: 0,
+    members: 0,
+    jewels: 0
+};
+
+function syncToteboardStateFromStats(stats) {
+    const tipsVal = parseFloat(stats.other_donations ?? stats.shortcut_donations ?? 0) || 0;
+    const scVal = parseFloat(stats.superchats ?? 0) || 0;
+    const memVal = parseInt(stats.members ?? 0, 10) || 0;
+    const jewVal = parseInt(stats.jewels ?? 0, 10) || 0;
+
+    toteboardState.shortcut_donations = Number(tipsVal.toFixed(2));
+    toteboardState.superchats = Number(scVal.toFixed(2));
+    toteboardState.members = memVal;
+    toteboardState.jewels = jewVal;
+}
+
+async function saveToteboardStateToDropbox(nextState) {
+    toteboardState = {
+        ...toteboardState,
+        ...nextState
+    };
+
+    const tipsFixed = Number(toteboardState.shortcut_donations || 0).toFixed(2);
+    const scFixed = Number(toteboardState.superchats || 0).toFixed(2);
+    const memInt = Math.round(Number(toteboardState.members || 0));
+    const jewInt = Math.round(Number(toteboardState.jewels || 0));
+
+    cachedShiftStats.other_donations = tipsFixed;
+    cachedShiftStats.shortcut_donations = Number(tipsFixed);
+    cachedShiftStats.superchats = scFixed;
+    cachedShiftStats.members = memInt;
+    cachedShiftStats.jewels = jewInt;
+    cachedShiftStats.lastUpdated = new Date().toISOString();
+
+    await uploadToDropbox('shift_stats.json', JSON.stringify(cachedShiftStats, null, 2));
+}
+
+const ytTracker = createYouTubeChatTracker({
+    getToteboardState: () => toteboardState,
+    saveToteboardState: saveToteboardStateToDropbox,
+    io
+});
+
+// Hydrate initial state from Dropbox on boot
+(async () => {
+    const initialStats = await getShiftStatsFromDropbox();
+    cachedShiftStats = { ...getDefaultStats(), ...initialStats };
+    syncToteboardStateFromStats(cachedShiftStats);
+})();
+
 app.get('/', (req, res) => {
     res.send('Telemetry physics engine server is up and running safely!');
 });
@@ -201,17 +263,7 @@ app.get('/api/current-items', async (req, res) => {
 // Helper function to perform a full shift wipe
 async function executeShiftReset() {
     let freshStats = { 
-        app_tips: "0.00", 
-        stream_tips: "0.00", 
-        other_donations: "0.00",
-        superchats: "0.00",
-        jewels: 0,
-        members: 0,
-        subs: 0,
-        shift_start_subs: null,
-        grand_total: "0.00",
-        total_miles: "0.0",
-        offer_history: [],
+        ...getDefaultStats(),
         lastUpdated: new Date().toISOString()
     };
 
@@ -248,13 +300,17 @@ async function executeShiftReset() {
         await uploadToDropbox(file.name, file.content);
     }
 
+    cachedShiftStats = freshStats;
+    syncToteboardStateFromStats(cachedShiftStats);
+
     return freshStats;
 }
 
-// Full Shift Reset Route (Clears telemetry & tote board)
+// Full Shift Reset Route (Clears telemetry, tote board & chat/recap stats)
 app.get('/reset-shift', async (req, res) => {
     try {
         await executeShiftReset();
+        await ytTracker.resetShiftStats();
         accumulatedTerrainAdjustmentMiles = 0.0;
         lastKnownAltitudeMeters = null;
         savedPreviousTripsMiles = 0.0;
@@ -262,7 +318,7 @@ app.get('/reset-shift', async (req, res) => {
         shiftStartTime = null;
         io.emit('shift_reset');
 
-        console.log('[Shift Reset] Shift totals and telemetry successfully cleared.');
+        console.log('[Shift Reset] Shift totals, chat/recap stats, and telemetry successfully cleared.');
         res.json({ status: 'success', message: 'Shift stats reset to $0.00 and 0.0 miles!' });
     } catch (err) {
         console.error('Reset Shift Error:', err.message || err);
@@ -648,6 +704,9 @@ Rules:
             currentStats.offer_history.push(offerRecord);
             currentStats.lastUpdated = new Date().toISOString();
 
+            cachedShiftStats = { ...getDefaultStats(), ...currentStats };
+            syncToteboardStateFromStats(cachedShiftStats);
+
             const itemsPayload = {
                 status: orderStatus,
                 items: parsedItems,
@@ -766,6 +825,9 @@ app.post('/remove-offer', async (req, res) => {
         }
         currentStats.lastUpdated = new Date().toISOString();
 
+        cachedShiftStats = { ...getDefaultStats(), ...currentStats };
+        syncToteboardStateFromStats(cachedShiftStats);
+
         const emptyItemsObject = {
             status: "DELIVERING",
             items: [],
@@ -838,6 +900,9 @@ app.post('/add-tip', async (req, res) => {
         currentStats.grand_total = updatedGrandTotal;
         currentStats.lastUpdated = new Date().toISOString();
 
+        cachedShiftStats = { ...getDefaultStats(), ...currentStats };
+        syncToteboardStateFromStats(cachedShiftStats);
+
         const filesToUpload = [
             { name: 'shift_stats.json', content: JSON.stringify(currentStats, null, 2) }
         ];
@@ -862,8 +927,35 @@ app.post('/add-tip', async (req, res) => {
 });
 
 // =========================================================================
-// PAPA GIGS TOTE BOARD API ENDPOINTS
+// PAPA GIGS TOTE BOARD, SHORTCUT TIPS & YOUTUBE CHAT RECAP ENDPOINTS
 // =========================================================================
+
+// iOS Shortcut endpoint for Cash App / Venmo / Zelle / PayPal tips + optional donor name
+app.post('/api/donations/shortcut', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+        const { amount, donor } = req.body || {};
+        const tipAmount = parseFloat(amount || 0);
+
+        if (isNaN(tipAmount) || tipAmount <= 0) {
+            return res.status(400).json({ error: 'Invalid tip amount' });
+        }
+
+        cachedShiftStats.grand_total = (parseFloat(cachedShiftStats.grand_total || 0) + tipAmount).toFixed(2);
+        const updatedPayload = await ytTracker.recordShortcutTip({
+            amount: tipAmount,
+            donor: donor || 'Supporter'
+        });
+
+        res.json({
+            status: 'success',
+            data: updatedPayload
+        });
+    } catch (err) {
+        console.error('Shortcut tip error:', err.message || err);
+        res.status(500).json({ error: 'Failed to record shortcut tip' });
+    }
+});
 
 app.get('/api/toteboard', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -871,7 +963,11 @@ app.get('/api/toteboard', async (req, res) => {
 
     try {
         let stats = await getShiftStatsFromDropbox();
-        
+        cachedShiftStats = { ...getDefaultStats(), ...stats };
+        syncToteboardStateFromStats(cachedShiftStats);
+
+        const trackerPayload = ytTracker.buildToteboardPayload();
+
         let appsBreakdown = {
             "DoorDash": 0,
             "Uber Eats": 0,
@@ -897,12 +993,14 @@ app.get('/api/toteboard', async (req, res) => {
             gross_earnings: parseFloat(stats.grand_total || 0),
             miles: parseFloat(stats.total_miles || 0),
             app_tips: parseFloat(stats.app_tips || 0),
-            other_donations: parseFloat(stats.other_donations || 0),
-            superchats: parseFloat(stats.superchats || 0),
-            jewels: parseInt(stats.jewels || 0),
-            members: parseInt(stats.members || 0),
+            other_donations: trackerPayload.shortcut_donations,
+            shortcut_donations: trackerPayload.shortcut_donations,
+            superchats: trackerPayload.superchats,
+            jewels: trackerPayload.jewels,
+            members: trackerPayload.members,
             subs: parseInt(stats.subs || 0),
             shift_start_subs: stats.shift_start_subs,
+            leaderboards: trackerPayload.leaderboards,
             apps_breakdown: appsBreakdown,
             offer_history: stats.offer_history || [],
             last_updated: stats.lastUpdated || new Date().toISOString()
@@ -916,49 +1014,90 @@ app.get('/api/toteboard', async (req, res) => {
 app.post('/api/toteboard/add-donation', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     try {
-        const { type, amount } = req.body;
+        const { type, amount, donor, giftedCount } = req.body || {};
         const addAmount = parseFloat(amount || 0);
 
         if (isNaN(addAmount) || addAmount <= 0) {
             return res.status(400).json({ error: 'Invalid donation amount' });
         }
 
-        let currentStats = await getShiftStatsFromDropbox();
+        let currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
 
         if (type === 'app_tip') {
             currentStats.app_tips = (parseFloat(currentStats.app_tips || 0) + addAmount).toFixed(2);
-        } else if (type === 'superchat') {
-            currentStats.superchats = (parseFloat(currentStats.superchats || 0) + addAmount).toFixed(2);
+            cachedShiftStats = currentStats;
+            syncToteboardStateFromStats(cachedShiftStats);
+            await uploadToDropbox('shift_stats.json', JSON.stringify(currentStats, null, 2));
+            const payload = ytTracker.buildToteboardPayload();
+            io.emit('toteboard_update', payload);
+            return res.json({ status: 'success', data: currentStats, toteboard: payload });
+        }
+
+        if (type === 'superchat') {
             currentStats.grand_total = (parseFloat(currentStats.grand_total || 0) + addAmount).toFixed(2);
-        } else if (type === 'jewel') {
-            currentStats.jewels = (parseInt(currentStats.jewels || 0) + parseInt(addAmount));
-        } else if (type === 'member' || type === 'membership') {
-            currentStats.members = (parseInt(currentStats.members || 0) + parseInt(addAmount));
-        } else if (type === 'sub' || type === 'subscriber') {
-            const currentSubCount = parseInt(currentStats.subs || 0) + parseInt(addAmount);
+            cachedShiftStats = currentStats;
+            syncToteboardStateFromStats(cachedShiftStats);
+            const payload = await ytTracker.recordDonationAdjustment({
+                type: 'superchat',
+                amount: addAmount,
+                donor: donor || 'Supporter'
+            });
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
+        }
+
+        if (type === 'jewel') {
+            cachedShiftStats = currentStats;
+            syncToteboardStateFromStats(cachedShiftStats);
+            const payload = await ytTracker.recordDonationAdjustment({
+                type: 'jewel',
+                amount: parseInt(addAmount, 10) || 1,
+                donor: donor || 'Supporter'
+            });
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
+        }
+
+        if (type === 'member' || type === 'membership') {
+            const count = Math.max(1, parseInt(giftedCount || addAmount || 1, 10) || 1);
+            cachedShiftStats = currentStats;
+            syncToteboardStateFromStats(cachedShiftStats);
+            const payload = await ytTracker.recordDonationAdjustment({
+                type: 'member',
+                amount: count,
+                donor: donor || 'Supporter',
+                giftedCount: parseInt(giftedCount || 0, 10) || 0
+            });
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
+        }
+
+        if (type === 'sub' || type === 'subscriber') {
+            const currentSubCount = parseInt(currentStats.subs || 0) + parseInt(addAmount, 10);
             currentStats.subs = currentSubCount;
 
             if (currentStats.shift_start_subs !== undefined && currentStats.shift_start_subs !== null) {
-                currentStats.shift_start_subs = parseInt(currentStats.shift_start_subs) - parseInt(addAmount);
+                currentStats.shift_start_subs = parseInt(currentStats.shift_start_subs, 10) - parseInt(addAmount, 10);
             }
-        } else {
-            currentStats.other_donations = (parseFloat(currentStats.other_donations || 0) + addAmount).toFixed(2);
-            currentStats.grand_total = (parseFloat(currentStats.grand_total || 0) + addAmount).toFixed(2);
+            currentStats.lastUpdated = new Date().toISOString();
+            cachedShiftStats = currentStats;
+            await uploadToDropbox('shift_stats.json', JSON.stringify(currentStats, null, 2));
+            const payload = ytTracker.buildToteboardPayload();
+            io.emit('toteboard_update', payload);
+            return res.json({ status: 'success', data: currentStats, toteboard: payload });
         }
 
-        currentStats.lastUpdated = new Date().toISOString();
-
-        const filesToUpload = [
-            { name: 'shift_stats.json', content: JSON.stringify(currentStats, null, 2) }
-        ];
-
-        for (const file of filesToUpload) {
-            await uploadToDropbox(file.name, file.content);
-        }
+        // Default: direct tip / donation
+        currentStats.grand_total = (parseFloat(currentStats.grand_total || 0) + addAmount).toFixed(2);
+        cachedShiftStats = currentStats;
+        syncToteboardStateFromStats(cachedShiftStats);
+        const payload = await ytTracker.recordDonationAdjustment({
+            type: 'donation',
+            amount: addAmount,
+            donor: donor || 'Supporter'
+        });
 
         res.json({
             status: 'success',
-            data: currentStats
+            data: cachedShiftStats,
+            toteboard: payload
         });
     } catch (err) {
         console.error('Tote board add donation error:', err.message || err);
@@ -970,13 +1109,46 @@ app.post('/api/toteboard/reset', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     try {
         const resetStats = await executeShiftReset();
+        await ytTracker.resetShiftStats();
         io.emit('items_update', { status: "DELIVERING", items: [], totalCalories: 0, totalProtein: 0, estimatedPrice: 0.00 });
-        console.log('[Tote Board Reset] Cleared shift earnings & offer history (Car telemetry untouched)');
+        console.log('[Tote Board Reset] Cleared shift earnings, chat/recap stats & offer history (Car telemetry untouched)');
         res.json({ status: 'success', data: resetStats });
     } catch (err) {
         console.error('Tote board reset error:', err.message || err);
         res.status(500).json({ error: 'Failed to reset tote board' });
     }
+});
+
+// Start tracking YouTube Live Chat by videoId or liveChatId
+app.post('/api/youtube/chat/start', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+        let { liveChatId, videoId } = req.body || {};
+        if (!liveChatId && videoId) {
+            liveChatId = await ytTracker.resolveLiveChatIdFromVideoId(videoId);
+        }
+        if (!liveChatId) {
+            return res.status(400).json({ ok: false, error: 'Provide liveChatId or videoId' });
+        }
+        const status = ytTracker.startStream(liveChatId);
+        res.json({ ok: true, ...status });
+    } catch (err) {
+        console.error('YouTube chat start error:', err.message || err);
+        res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+app.post('/api/youtube/chat/stop', (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    ytTracker.stopStream();
+    res.json({ ok: true, running: false });
+});
+
+// End-of-stream recap data (top chatters, greeters, toy players, supers, tips, gifted members, jewels)
+app.get('/api/recap', (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const topN = Math.max(1, Math.min(20, parseInt(req.query.top || '5', 10) || 5));
+    res.json(ytTracker.getRecapData(topN));
 });
 
 // =========================================================================
