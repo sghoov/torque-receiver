@@ -337,6 +337,56 @@ function createYouTubeChatTracker({
     return chatId;
   }
 
+  function extractJsonObjectsFromBuffer(currentBuffer) {
+    const objects = [];
+    let startIdx = -1;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = 0; i < currentBuffer.length; i++) {
+      const ch = currentBuffer[i];
+
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+
+      if (inString) {
+        if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+
+      if (ch === '{') {
+        if (depth === 0) {
+          startIdx = i;
+        }
+        depth += 1;
+      } else if (ch === '}') {
+        if (depth > 0) {
+          depth -= 1;
+          if (depth === 0 && startIdx !== -1) {
+            objects.push(currentBuffer.slice(startIdx, i + 1));
+            startIdx = -1;
+          }
+        }
+      }
+    }
+
+    const remainderStart = startIdx !== -1 ? startIdx : currentBuffer.length;
+    const remainingBuffer = currentBuffer.slice(remainderStart).replace(/^[\s,\[\]]+/, '');
+    return { objects, remainingBuffer };
+  }
+
   async function streamLoop() {
     while (isRunning && activeLiveChatId) {
       abortController = new AbortController();
@@ -346,7 +396,7 @@ function createYouTubeChatTracker({
         const url = new URL('https://youtube.googleapis.com/youtube/v3/liveChat/messages/stream');
         url.searchParams.set('liveChatId', activeLiveChatId);
         url.searchParams.set('part', 'id,snippet,authorDetails');
-        url.searchParams.set('maxResults', '500');
+        url.searchParams.set('maxResults', '75');
         if (nextPageToken) {
           url.searchParams.set('pageToken', nextPageToken);
         }
@@ -383,15 +433,12 @@ function createYouTubeChatTracker({
 
           buffer += decoder.decode(value, { stream: true });
 
-          // Parse complete JSON chunks/lines as they arrive
-          let newlineIdx;
-          while ((newlineIdx = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, newlineIdx).trim();
-            buffer = buffer.slice(newlineIdx + 1);
-            if (!line) continue;
+          const { objects, remainingBuffer } = extractJsonObjectsFromBuffer(buffer);
+          buffer = remainingBuffer;
 
+          for (const rawObj of objects) {
             try {
-              const chunk = JSON.parse(line);
+              const chunk = JSON.parse(rawObj);
               if (chunk.nextPageToken) {
                 nextPageToken = chunk.nextPageToken;
               }
@@ -403,11 +450,12 @@ function createYouTubeChatTracker({
                   }
                 }
                 if (anyChanged) {
+                  console.log(`[YT Chat Stream] Processed ${chunk.items.length} item(s)`);
                   await broadcastState(true);
                 }
               }
-            } catch {
-              // Multi-line JSON chunk; keep buffering until valid JSON parses
+            } catch (parseErr) {
+              console.warn('[YT Chat Stream] Failed to parse JSON object:', parseErr.message);
             }
           }
         }
