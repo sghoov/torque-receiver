@@ -25,6 +25,8 @@ const dbx = new Dropbox({
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
+const RECAP_DROPBOX_PATH = '/recap_state.json';
+
 // APP BRAND THEME MAP
 const APP_THEMES = {
     "DoorDash": { color: "#FF3008", logoFilename: "dd logo.png" },
@@ -161,6 +163,25 @@ async function readDropboxFloat(filePath, defaultValue = 0.0) {
     }
 }
 
+// Persist and hydrate YouTube recap state via Dropbox so last stream data survives restarts
+async function loadRecapFromDropbox() {
+    if (!process.env.DROPBOX_REFRESH_TOKEN) return null;
+    try {
+        const fileDownload = await dbx.filesDownload({ path: RECAP_DROPBOX_PATH });
+        const raw = fileDownload.result.fileBinary
+            ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8')
+            : String(fileDownload.result.fileBinary || '');
+        return raw ? JSON.parse(raw) : null;
+    } catch (err) {
+        return null;
+    }
+}
+
+async function saveRecapToDropbox(snapshot) {
+    if (!process.env.DROPBOX_REFRESH_TOKEN || !snapshot) return;
+    await uploadToDropbox(RECAP_DROPBOX_PATH, JSON.stringify(snapshot, null, 2));
+}
+
 const MILEAGE_RATE = 0.725; // IRS Rate
 
 // PERSISTENT SERVER STATE STORAGE
@@ -231,6 +252,8 @@ async function saveToteboardStateToDropbox(nextState) {
 const ytTracker = createYouTubeChatTracker({
     getToteboardState: () => toteboardState,
     saveToteboardState: saveToteboardStateToDropbox,
+    loadRecapState: loadRecapFromDropbox,
+    saveRecapState: saveRecapToDropbox,
     io
 });
 
@@ -1135,6 +1158,32 @@ app.post('/api/youtube/chat/start', async (req, res) => {
     } catch (err) {
         console.error('YouTube chat start error:', err.message || err);
         res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+// Auto-detect active or scheduled upcoming broadcast and start tracking
+app.post('/api/youtube/chat/auto-start', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+        const found = await ytTracker.findActiveOrUpcomingBroadcast();
+        if (!found) {
+            return res.status(404).json({
+                ok: false,
+                error: 'No active or upcoming YouTube live broadcast found'
+            });
+        }
+        const started = ytTracker.startStream(found.activeLiveChatId);
+        return res.json({
+            ok: true,
+            broadcastStatus: found.status,
+            videoId: found.videoId,
+            title: found.title,
+            scheduledStartTime: found.scheduledStartTime,
+            ...started
+        });
+    } catch (err) {
+        console.error('[YT Auto-Start] Error:', err.message || err);
+        return res.status(500).json({ ok: false, error: err.message });
     }
 });
 
