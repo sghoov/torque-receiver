@@ -1,21 +1,34 @@
 // youtube-chat-tracker.js
-// Complete YouTube Live Chat streamer & supporter/recap tracker with automatic OAuth2 token refresh
+// Complete YouTube Live Chat streamer & supporter/recap tracker with OAuth2 refresh & persistence
+
+const fs = require('fs');
+const path = require('path');
 
 const GREETING_REGEX =
   /^(hi+|hey+|hello+|yo+|sup+|what'?s up|good (morning|afternoon|evening|night)|rollin'?|we'?re rollin'?|o7|👋|🙌)\b/i;
 
+const DEFAULT_RECAP_CACHE_FILE = path.join(__dirname, 'recap-state.json');
+
 function createYouTubeChatTracker({
   getToteboardState,
   saveToteboardState,
+  loadRecapState,
+  saveRecapState,
   io,
   apiKey = process.env.YOUTUBE_API_KEY || '',
   accessToken = process.env.YOUTUBE_OAUTH_ACCESS_TOKEN || ''
 }) {
   let activeLiveChatId = null;
+  let lastBroadcastChatId = null;
   let nextPageToken = null;
   let abortController = null;
   let reconnectTimer = null;
+  let persistTimer = null;
   let isRunning = false;
+
+  // Stream-level chat metadata
+  let firstChatter = null;
+  let lastChatter = null;
 
   // OAuth2 token cache (refreshed automatically via YOUTUBE_REFRESH_TOKEN)
   let cachedAccessToken = accessToken || '';
@@ -34,6 +47,113 @@ function createYouTubeChatTracker({
     gifted: new Map(),
     jewels: new Map()
   };
+
+  function exportRecapSnapshot() {
+    return {
+      savedAt: new Date().toISOString(),
+      lastBroadcastChatId: activeLiveChatId || lastBroadcastChatId || null,
+      firstChatter,
+      lastChatter,
+      viewerStats: Array.from(viewerStats.entries()),
+      supporterTotals: {
+        superchats: Array.from(supporterTotals.superchats.entries()),
+        tips: Array.from(supporterTotals.tips.entries()),
+        gifted: Array.from(supporterTotals.gifted.entries()),
+        jewels: Array.from(supporterTotals.jewels.entries())
+      }
+    };
+  }
+
+  function importRecapSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+
+    if (snapshot.lastBroadcastChatId) {
+      lastBroadcastChatId = String(snapshot.lastBroadcastChatId);
+    }
+    firstChatter = snapshot.firstChatter || null;
+    lastChatter = snapshot.lastChatter || null;
+
+    if (Array.isArray(snapshot.viewerStats)) {
+      viewerStats.clear();
+      for (const [k, v] of snapshot.viewerStats) {
+        if (k && v && typeof v === 'object') {
+          viewerStats.set(String(k), v);
+        }
+      }
+    }
+
+    const st = snapshot.supporterTotals || {};
+    for (const key of ['superchats', 'tips', 'gifted', 'jewels']) {
+      if (Array.isArray(st[key])) {
+        supporterTotals[key].clear();
+        for (const [name, val] of st[key]) {
+          if (name) {
+            supporterTotals[key].set(String(name), Number(val) || 0);
+          }
+        }
+      }
+    }
+  }
+
+  async function persistRecapNow() {
+    const snapshot = exportRecapSnapshot();
+    try {
+      await fs.promises.writeFile(DEFAULT_RECAP_CACHE_FILE, JSON.stringify(snapshot, null, 2), 'utf8');
+    } catch (err) {
+      console.warn('[YT Chat Recap] Local disk save warning:', err.message);
+    }
+
+    if (typeof saveRecapState === 'function') {
+      try {
+        await saveRecapState(snapshot);
+      } catch (err) {
+        console.warn('[YT Chat Recap] External saveRecapState warning:', err.message);
+      }
+    }
+  }
+
+  function scheduleRecapPersist(immediate = false) {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (immediate) {
+      persistRecapNow();
+      return;
+    }
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistRecapNow();
+    }, 2000);
+  }
+
+  async function initPersistedRecap() {
+    // 1. Try external loader (e.g. Dropbox) first
+    if (typeof loadRecapState === 'function') {
+      try {
+        const external = await loadRecapState();
+        if (external && (Array.isArray(external.viewerStats) || external.supporterTotals)) {
+          importRecapSnapshot(external);
+          console.log(`[YT Chat Recap] Restored ${viewerStats.size} viewer(s) from external storage`);
+          return;
+        }
+      } catch (err) {
+        console.warn('[YT Chat Recap] External loadRecapState warning:', err.message);
+      }
+    }
+
+    // 2. Fallback to local disk snapshot
+    try {
+      if (fs.existsSync(DEFAULT_RECAP_CACHE_FILE)) {
+        const raw = await fs.promises.readFile(DEFAULT_RECAP_CACHE_FILE, 'utf8');
+        const parsed = JSON.parse(raw);
+        importRecapSnapshot(parsed);
+        console.log(`[YT Chat Recap] Restored ${viewerStats.size} viewer(s) from local cache`);
+      }
+    } catch (err) {
+      console.warn('[YT Chat Recap] Local cache load warning:', err.message);
+    }
+  }
 
   async function getAuthHeaders() {
     const clientId = process.env.YOUTUBE_CLIENT_ID;
@@ -135,15 +255,29 @@ function createYouTubeChatTracker({
     };
   }
 
-  async function broadcastState(persist = true) {
+  async function broadcastState(persist = true, immediateRecapSave = false) {
     if (persist && typeof saveToteboardState === 'function') {
       await saveToteboardState(getToteboardState());
+    }
+    if (persist) {
+      scheduleRecapPersist(immediateRecapSave);
     }
     const payload = buildToteboardPayload();
     if (io) {
       io.emit('toteboard_update', payload);
     }
     return payload;
+  }
+
+  function clearRecapMaps() {
+    giftComboByMessageId.clear();
+    viewerStats.clear();
+    supporterTotals.superchats.clear();
+    supporterTotals.tips.clear();
+    supporterTotals.gifted.clear();
+    supporterTotals.jewels.clear();
+    firstChatter = null;
+    lastChatter = null;
   }
 
   // Record iOS Shortcut / Cash App / Venmo / Zelle / PayPal tips + optional donor name
@@ -160,7 +294,7 @@ function createYouTubeChatTracker({
     const viewer = getOrCreateViewer(`tip:${donor}`, donor);
     viewer.tipsAmount = Number((viewer.tipsAmount + numAmount).toFixed(2));
 
-    return broadcastState(true);
+    return broadcastState(true, true);
   }
 
   // Record SE widget or manual adjustments
@@ -188,16 +322,11 @@ function createYouTubeChatTracker({
       }
     }
 
-    return broadcastState(true);
+    return broadcastState(true, true);
   }
 
   async function resetShiftStats() {
-    giftComboByMessageId.clear();
-    viewerStats.clear();
-    supporterTotals.superchats.clear();
-    supporterTotals.tips.clear();
-    supporterTotals.gifted.clear();
-    supporterTotals.jewels.clear();
+    clearRecapMaps();
 
     const state = getToteboardState();
     state.shortcut_donations = 0;
@@ -208,6 +337,8 @@ function createYouTubeChatTracker({
     if (typeof saveToteboardState === 'function') {
       await saveToteboardState(state);
     }
+    await persistRecapNow();
+
     if (io) {
       io.emit('shift_reset');
       io.emit('toteboard_update', buildToteboardPayload());
@@ -229,6 +360,11 @@ function createYouTubeChatTracker({
     if (type === 'textMessageEvent') {
       const text = String(snippet.textMessageDetails?.messageText || '').trim();
       if (!text) return false;
+
+      if (!firstChatter) {
+        firstChatter = displayName;
+      }
+      lastChatter = displayName;
 
       const viewer = getOrCreateViewer(channelId, displayName);
       viewer.messages += 1;
@@ -282,7 +418,6 @@ function createYouTubeChatTracker({
       viewer.giftedMembers += count;
       changed = true;
     } else if (type === 'giftEvent' && messageId) {
-      // YouTube reuses message.id across combo increments; replace previous combo value instead of double-counting
       const giftDetails = snippet.giftDetails || {};
       const jewelsAmount = Math.max(0, parseInt(giftDetails.jewelsAmount || 0, 10) || 0);
       const comboCount = Math.max(1, parseInt(giftDetails.comboCount || 1, 10) || 1);
@@ -335,6 +470,59 @@ function createYouTubeChatTracker({
       throw new Error('No activeLiveChatId found for this broadcast');
     }
     return chatId;
+  }
+
+  async function findActiveOrUpcomingBroadcast() {
+    const headers = await getAuthHeaders();
+    if (!headers.Authorization) {
+      throw new Error('OAuth credentials required to query liveBroadcasts');
+    }
+
+    const statusesToCheck = ['active', 'upcoming'];
+
+    for (const status of statusesToCheck) {
+      const url = new URL('https://www.googleapis.com/youtube/v3/liveBroadcasts');
+      url.searchParams.set('part', 'id,snippet,status');
+      url.searchParams.set('broadcastStatus', status);
+      url.searchParams.set('maxResults', '10');
+
+      let res = await fetch(url.toString(), { headers });
+      if (res.status === 401) {
+        invalidateAccessToken();
+        const retryHeaders = await getAuthHeaders();
+        res = await fetch(url.toString(), { headers: retryHeaders });
+      }
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(`YouTube liveBroadcasts.list (${status}) error (${res.status}): ${JSON.stringify(data)}`);
+      }
+
+      const items = Array.isArray(data.items) ? data.items : [];
+      if (items.length > 0) {
+        if (status === 'upcoming') {
+          items.sort((a, b) => {
+            const tA = new Date(a?.snippet?.scheduledStartTime || 0).getTime();
+            const tB = new Date(b?.snippet?.scheduledStartTime || 0).getTime();
+            return tA - tB;
+          });
+        }
+
+        const chosen = items[0];
+        const videoId = chosen.id;
+        const activeChat = await resolveLiveChatIdFromVideoId(videoId);
+
+        return {
+          status,
+          videoId,
+          title: chosen?.snippet?.title || '',
+          scheduledStartTime: chosen?.snippet?.scheduledStartTime || null,
+          activeLiveChatId: activeChat
+        };
+      }
+    }
+
+    return null;
   }
 
   function extractJsonObjectsFromBuffer(currentBuffer) {
@@ -451,7 +639,7 @@ function createYouTubeChatTracker({
                 }
                 if (anyChanged) {
                   console.log(`[YT Chat Stream] Processed ${chunk.items.length} item(s)`);
-                  await broadcastState(true);
+                  await broadcastState(true, false);
                 }
               }
             } catch (parseErr) {
@@ -465,15 +653,29 @@ function createYouTubeChatTracker({
         await new Promise((r) => setTimeout(r, 3000));
       }
     }
+
+    // Stream ended — keep viewerStats & supporterTotals intact and persist final snapshot
+    isRunning = false;
+    await persistRecapNow();
   }
 
-  function startStream(liveChatId) {
+  function startStream(liveChatId, { resetPrevious = 'auto' } = {}) {
+    const cleanChatId = String(liveChatId).trim();
     stopStream();
-    activeLiveChatId = String(liveChatId).trim();
+
+    // Only clear previous stream's recap if switching to a brand-new liveChatId (or forced)
+    const isNewBroadcast = Boolean(lastBroadcastChatId && lastBroadcastChatId !== cleanChatId);
+    if (resetPrevious === true || (resetPrevious === 'auto' && isNewBroadcast)) {
+      clearRecapMaps();
+    }
+
+    activeLiveChatId = cleanChatId;
+    lastBroadcastChatId = cleanChatId;
     nextPageToken = null;
     isRunning = true;
+    scheduleRecapPersist(true);
     streamLoop();
-    return { activeLiveChatId, running: true };
+    return { activeLiveChatId, running: true, resetPreviousApplied: resetPrevious === true || (resetPrevious === 'auto' && isNewBroadcast) };
   }
 
   function stopStream() {
@@ -483,10 +685,15 @@ function createYouTubeChatTracker({
       abortController.abort();
       abortController = null;
     }
+    scheduleRecapPersist(true);
   }
 
   function getRecapData(topN = 5) {
     const viewers = Array.from(viewerStats.values());
+    const chatParticipants = viewers.filter((v) => v.messages > 0);
+    const totalMessages = viewers.reduce((sum, v) => sum + Number(v.messages || 0), 0);
+    const totalCommands = viewers.reduce((sum, v) => sum + Number(v.commands || 0), 0);
+
     const sortBy = (fn) =>
       [...viewers]
         .filter((v) => fn(v) > 0)
@@ -494,8 +701,13 @@ function createYouTubeChatTracker({
         .slice(0, topN);
 
     return {
-      activeLiveChatId,
+      activeLiveChatId: activeLiveChatId || lastBroadcastChatId,
       running: isRunning,
+      uniqueChatters: chatParticipants.length,
+      totalMessages,
+      totalCommands,
+      firstChatter,
+      lastChatter,
       totals: buildToteboardPayload(),
       topChatters: sortBy((v) => v.messages).map((v) => ({
         name: v.name,
@@ -517,10 +729,14 @@ function createYouTubeChatTracker({
     };
   }
 
+  // Hydrate persisted recap state automatically on creation
+  initPersistedRecap();
+
   return {
     startStream,
     stopStream,
     resolveLiveChatIdFromVideoId,
+    findActiveOrUpcomingBroadcast,
     recordShortcutTip,
     recordDonationAdjustment,
     resetShiftStats,
