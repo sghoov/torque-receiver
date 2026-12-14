@@ -1,5 +1,5 @@
 // youtube-chat-tracker.js
-// Complete YouTube Live Chat streamer & supporter/recap tracker with OAuth2 refresh & persistence
+// Complete YouTube Live Chat poller & supporter/recap tracker with OAuth2 refresh & persistence
 
 const fs = require('fs');
 const path = require('path');
@@ -533,66 +533,17 @@ function createYouTubeChatTracker({
     return null;
   }
 
-  function extractJsonObjectsFromBuffer(currentBuffer) {
-    const objects = [];
-    let startIdx = -1;
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-
-    for (let i = 0; i < currentBuffer.length; i++) {
-      const ch = currentBuffer[i];
-
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-
-      if (inString) {
-        if (ch === '\\') {
-          escaped = true;
-        } else if (ch === '"') {
-          inString = false;
-        }
-        continue;
-      }
-
-      if (ch === '"') {
-        inString = true;
-        continue;
-      }
-
-      if (ch === '{') {
-        if (depth === 0) {
-          startIdx = i;
-        }
-        depth += 1;
-      } else if (ch === '}') {
-        if (depth > 0) {
-          depth -= 1;
-          if (depth === 0 && startIdx !== -1) {
-            objects.push(currentBuffer.slice(startIdx, i + 1));
-            startIdx = -1;
-          }
-        }
-      }
-    }
-
-    const remainderStart = startIdx !== -1 ? startIdx : currentBuffer.length;
-    const remainingBuffer = currentBuffer.slice(remainderStart).replace(/^[\s,\[\]]+/, '');
-    return { objects, remainingBuffer };
-  }
-
   async function streamLoop() {
     while (isRunning && activeLiveChatId) {
       abortController = new AbortController();
+      let pollDelayMs = 2000;
 
       try {
         const headers = await getAuthHeaders();
-        const url = new URL('https://youtube.googleapis.com/youtube/v3/liveChat/messages/stream');
+        const url = new URL('https://www.googleapis.com/youtube/v3/liveChat/messages');
         url.searchParams.set('liveChatId', activeLiveChatId);
         url.searchParams.set('part', 'id,snippet,authorDetails');
-        url.searchParams.set('maxResults', '75');
+        url.searchParams.set('maxResults', '200');
         if (nextPageToken) {
           url.searchParams.set('pageToken', nextPageToken);
         }
@@ -606,7 +557,7 @@ function createYouTubeChatTracker({
         });
 
         if (res.status === 401) {
-          console.warn('[YT Chat Stream] 401 Unauthorized — refreshing OAuth token...');
+          console.warn('[YT Chat Poll] 401 Unauthorized — refreshing OAuth token...');
           invalidateAccessToken();
           await new Promise((r) => setTimeout(r, 1000));
           continue;
@@ -614,52 +565,43 @@ function createYouTubeChatTracker({
 
         if (!res.ok) {
           const errText = await res.text();
-          console.error('[YT Chat Stream] HTTP error:', res.status, errText);
+          console.error('[YT Chat Poll] HTTP error:', res.status, errText);
           await new Promise((r) => setTimeout(r, 5000));
           continue;
         }
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
+        const data = await res.json();
 
-        while (isRunning) {
-          const { done, value } = await reader.read();
-          if (done) break;
+        if (data.pollingIntervalMillis) {
+          pollDelayMs = Math.max(1000, Number(data.pollingIntervalMillis));
+        }
 
-          buffer += decoder.decode(value, { stream: true });
-
-          const { objects, remainingBuffer } = extractJsonObjectsFromBuffer(buffer);
-          buffer = remainingBuffer;
-
-          for (const rawObj of objects) {
-            try {
-              const chunk = JSON.parse(rawObj);
-              if (chunk.nextPageToken) {
-                nextPageToken = chunk.nextPageToken;
-              }
-              if (Array.isArray(chunk.items) && chunk.items.length > 0) {
-                let anyChanged = false;
-                for (const item of chunk.items) {
-                  if (handleLiveChatMessage(item)) {
-                    anyChanged = true;
-                  }
-                }
-                if (anyChanged) {
-                  console.log(`[YT Chat Stream] Processed ${chunk.items.length} item(s)`);
-                  await broadcastState(true, false);
-                }
-              }
-            } catch (parseErr) {
-              console.warn('[YT Chat Stream] Failed to parse JSON object:', parseErr.message);
+        if (Array.isArray(data.items) && data.items.length > 0) {
+          let anyChanged = false;
+          for (const item of data.items) {
+            if (handleLiveChatMessage(item)) {
+              anyChanged = true;
             }
           }
+          if (anyChanged) {
+            console.log(`[YT Chat Poll] Counted ${data.items.length} item(s)`);
+            await broadcastState(true, false);
+          }
+        }
+
+        if (data.nextPageToken) {
+          nextPageToken = data.nextPageToken;
         }
       } catch (err) {
         if (!isRunning || err.name === 'AbortError') break;
-        console.error('[YT Chat Stream] Reconnecting after error:', err.message);
-        await new Promise((r) => setTimeout(r, 3000));
+        console.error('[YT Chat Poll] Error, retrying:', err.message);
+        pollDelayMs = 3000;
       }
+
+      if (!isRunning) break;
+      await new Promise((r) => {
+        reconnectTimer = setTimeout(r, pollDelayMs);
+      });
     }
 
     isRunning = false;
