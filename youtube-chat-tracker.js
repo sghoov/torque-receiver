@@ -128,7 +128,6 @@ function createYouTubeChatTracker({
   }
 
   async function initPersistedRecap() {
-    // 1. Try external loader (e.g. Dropbox) first
     if (typeof loadRecapState === 'function') {
       try {
         const external = await loadRecapState();
@@ -142,7 +141,6 @@ function createYouTubeChatTracker({
       }
     }
 
-    // 2. Fallback to local disk snapshot
     try {
       if (fs.existsSync(DEFAULT_RECAP_CACHE_FILE)) {
         const raw = await fs.promises.readFile(DEFAULT_RECAP_CACHE_FILE, 'utf8');
@@ -256,16 +254,20 @@ function createYouTubeChatTracker({
   }
 
   async function broadcastState(persist = true, immediateRecapSave = false) {
-    if (persist && typeof saveToteboardState === 'function') {
-      await saveToteboardState(getToteboardState());
-    }
-    if (persist) {
-      scheduleRecapPersist(immediateRecapSave);
-    }
     const payload = buildToteboardPayload();
     if (io) {
       io.emit('toteboard_update', payload);
     }
+
+    if (persist) {
+      if (typeof saveToteboardState === 'function') {
+        saveToteboardState(payload).catch((err) => {
+          console.warn('[YT Toteboard] Background save warning:', err.message || err);
+        });
+      }
+      scheduleRecapPersist(immediateRecapSave);
+    }
+
     return payload;
   }
 
@@ -312,6 +314,12 @@ function createYouTubeChatTracker({
       addSupporterTotal(supporterTotals.tips, donor, numAmount, false);
       const viewer = getOrCreateViewer(`tip:${donor}`, donor);
       viewer.tipsAmount = Number((viewer.tipsAmount + numAmount).toFixed(2));
+    } else if (type === 'jewel') {
+      const jewelDelta = Math.max(1, parseInt(numAmount || 1, 10) || 1);
+      state.jewels = Math.max(0, Math.round(Number(state.jewels || 0) + jewelDelta));
+      addSupporterTotal(supporterTotals.jewels, donor, jewelDelta, true);
+      const viewer = getOrCreateViewer(`jewel:${donor}`, donor);
+      viewer.jewelsAmount += jewelDelta;
     } else if (type === 'member') {
       const count = Math.max(1, parseInt(giftedCount || amount || 1, 10) || 1);
       state.members = Math.round(Number(state.members || 0) + count);
@@ -335,7 +343,7 @@ function createYouTubeChatTracker({
     state.jewels = 0;
 
     if (typeof saveToteboardState === 'function') {
-      await saveToteboardState(state);
+      await saveToteboardState(buildToteboardPayload());
     }
     await persistRecapNow();
 
@@ -654,7 +662,6 @@ function createYouTubeChatTracker({
       }
     }
 
-    // Stream ended — keep viewerStats & supporterTotals intact and persist final snapshot
     isRunning = false;
     await persistRecapNow();
   }
@@ -663,7 +670,6 @@ function createYouTubeChatTracker({
     const cleanChatId = String(liveChatId).trim();
     stopStream();
 
-    // Only clear previous stream's recap if switching to a brand-new liveChatId (or forced)
     const isNewBroadcast = Boolean(lastBroadcastChatId && lastBroadcastChatId !== cleanChatId);
     if (resetPrevious === true || (resetPrevious === 'auto' && isNewBroadcast)) {
       clearRecapMaps();
@@ -675,7 +681,11 @@ function createYouTubeChatTracker({
     isRunning = true;
     scheduleRecapPersist(true);
     streamLoop();
-    return { activeLiveChatId, running: true, resetPreviousApplied: resetPrevious === true || (resetPrevious === 'auto' && isNewBroadcast) };
+    return {
+      activeLiveChatId,
+      running: true,
+      resetPreviousApplied: resetPrevious === true || (resetPrevious === 'auto' && isNewBroadcast)
+    };
   }
 
   function stopStream() {
@@ -729,7 +739,6 @@ function createYouTubeChatTracker({
     };
   }
 
-  // Hydrate persisted recap state automatically on creation
   initPersistedRecap();
 
   return {
