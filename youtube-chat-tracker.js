@@ -1,5 +1,5 @@
 // youtube-chat-tracker.js
-// Complete YouTube Live Chat poller & supporter/recap tracker with OAuth2 refresh & persistence
+// Complete YouTube Live Chat poller & supporter/recap tracker with automatic mod detection
 
 const fs = require('fs');
 const path = require('path');
@@ -26,21 +26,15 @@ function createYouTubeChatTracker({
   let persistTimer = null;
   let isRunning = false;
 
-  // Stream-level chat metadata
   let firstChatter = null;
   let lastChatter = null;
 
-  // OAuth2 token cache (refreshed automatically via YOUTUBE_REFRESH_TOKEN)
   let cachedAccessToken = accessToken || '';
   let tokenExpiresAt = 0;
 
-  // Track giftEvent combo updates by message.id so combo increments replace rather than double-add
   const giftComboByMessageId = new Map();
-
-  // Per-viewer engagement stats for end-of-stream recap
   const viewerStats = new Map();
 
-  // Per-category supporter totals: { superchats: Map, tips: Map, gifted: Map, jewels: Map }
   const supporterTotals = {
     superchats: new Map(),
     tips: new Map(),
@@ -77,7 +71,10 @@ function createYouTubeChatTracker({
       viewerStats.clear();
       for (const [k, v] of snapshot.viewerStats) {
         if (k && v && typeof v === 'object') {
-          viewerStats.set(String(k), v);
+          viewerStats.set(String(k), {
+            ...v,
+            isModerator: Boolean(v.isModerator)
+          });
         }
       }
     }
@@ -191,12 +188,13 @@ function createYouTubeChatTracker({
     tokenExpiresAt = 0;
   }
 
-  function getOrCreateViewer(channelId, displayName = 'Viewer') {
+  function getOrCreateViewer(channelId, displayName = 'Viewer', isModerator = false) {
     const safeId = String(channelId || displayName || 'unknown');
     if (!viewerStats.has(safeId)) {
       viewerStats.set(safeId, {
         channelId: safeId,
         name: String(displayName || 'Viewer').trim() || 'Viewer',
+        isModerator: Boolean(isModerator),
         messages: 0,
         greetings: 0,
         commands: 0,
@@ -210,6 +208,9 @@ function createYouTubeChatTracker({
     const v = viewerStats.get(safeId);
     if (displayName && displayName.trim()) {
       v.name = displayName.trim();
+    }
+    if (isModerator) {
+      v.isModerator = true;
     }
     return v;
   }
@@ -282,7 +283,6 @@ function createYouTubeChatTracker({
     lastChatter = null;
   }
 
-  // Record iOS Shortcut / Cash App / Venmo / Zelle / PayPal tips + optional donor name
   async function recordShortcutTip({ amount, donor = 'Supporter' }) {
     const numAmount = parseFloat(amount);
     if (!Number.isFinite(numAmount) || numAmount <= 0) {
@@ -293,13 +293,12 @@ function createYouTubeChatTracker({
     state.shortcut_donations = Number((Number(state.shortcut_donations || 0) + numAmount).toFixed(2));
 
     addSupporterTotal(supporterTotals.tips, donor, numAmount, false);
-    const viewer = getOrCreateViewer(`tip:${donor}`, donor);
+    const viewer = getOrCreateViewer(`tip:${donor}`, donor, false);
     viewer.tipsAmount = Number((viewer.tipsAmount + numAmount).toFixed(2));
 
     return broadcastState(true, true);
   }
 
-  // Record SE widget or manual adjustments
   async function recordDonationAdjustment({ type, amount, donor = 'Supporter', giftedCount = 0 }) {
     const state = getToteboardState();
     const numAmount = parseFloat(amount) || 0;
@@ -307,25 +306,25 @@ function createYouTubeChatTracker({
     if (type === 'superchat' && numAmount > 0) {
       state.superchats = Number((Number(state.superchats || 0) + numAmount).toFixed(2));
       addSupporterTotal(supporterTotals.superchats, donor, numAmount, false);
-      const viewer = getOrCreateViewer(`sc:${donor}`, donor);
+      const viewer = getOrCreateViewer(`sc:${donor}`, donor, false);
       viewer.superchatsAmount = Number((viewer.superchatsAmount + numAmount).toFixed(2));
     } else if (type === 'donation' && numAmount > 0) {
       state.shortcut_donations = Number((Number(state.shortcut_donations || 0) + numAmount).toFixed(2));
       addSupporterTotal(supporterTotals.tips, donor, numAmount, false);
-      const viewer = getOrCreateViewer(`tip:${donor}`, donor);
+      const viewer = getOrCreateViewer(`tip:${donor}`, donor, false);
       viewer.tipsAmount = Number((viewer.tipsAmount + numAmount).toFixed(2));
     } else if (type === 'jewel') {
       const jewelDelta = Math.max(1, parseInt(numAmount || 1, 10) || 1);
       state.jewels = Math.max(0, Math.round(Number(state.jewels || 0) + jewelDelta));
       addSupporterTotal(supporterTotals.jewels, donor, jewelDelta, true);
-      const viewer = getOrCreateViewer(`jewel:${donor}`, donor);
+      const viewer = getOrCreateViewer(`jewel:${donor}`, donor, false);
       viewer.jewelsAmount += jewelDelta;
     } else if (type === 'member') {
       const count = Math.max(1, parseInt(giftedCount || amount || 1, 10) || 1);
       state.members = Math.round(Number(state.members || 0) + count);
       if (giftedCount > 0) {
         addSupporterTotal(supporterTotals.gifted, donor, giftedCount, true);
-        const viewer = getOrCreateViewer(`gift:${donor}`, donor);
+        const viewer = getOrCreateViewer(`gift:${donor}`, donor, false);
         viewer.giftedMembers += giftedCount;
       }
     }
@@ -361,6 +360,7 @@ function createYouTubeChatTracker({
     const author = msg.authorDetails || {};
     const channelId = snippet.authorChannelId || author.channelId || author.displayName || 'viewer';
     const displayName = author.displayName || 'Viewer';
+    const isModerator = Boolean(author.isChatModerator);
     const type = snippet.type;
     const state = getToteboardState();
     let changed = false;
@@ -374,7 +374,7 @@ function createYouTubeChatTracker({
       }
       lastChatter = displayName;
 
-      const viewer = getOrCreateViewer(channelId, displayName);
+      const viewer = getOrCreateViewer(channelId, displayName, isModerator);
       viewer.messages += 1;
       changed = true;
 
@@ -394,7 +394,7 @@ function createYouTubeChatTracker({
         state.superchats = Number((Number(state.superchats || 0) + dollars).toFixed(2));
         addSupporterTotal(supporterTotals.superchats, displayName, dollars, false);
 
-        const viewer = getOrCreateViewer(channelId, displayName);
+        const viewer = getOrCreateViewer(channelId, displayName, isModerator);
         viewer.superchatsAmount = Number((viewer.superchatsAmount + dollars).toFixed(2));
         changed = true;
       }
@@ -407,13 +407,13 @@ function createYouTubeChatTracker({
         state.superchats = Number((Number(state.superchats || 0) + dollars).toFixed(2));
         addSupporterTotal(supporterTotals.superchats, displayName, dollars, false);
 
-        const viewer = getOrCreateViewer(channelId, displayName);
+        const viewer = getOrCreateViewer(channelId, displayName, isModerator);
         viewer.superchatsAmount = Number((viewer.superchatsAmount + dollars).toFixed(2));
         changed = true;
       }
     } else if (type === 'newSponsorEvent') {
       state.members = Math.round(Number(state.members || 0) + 1);
-      getOrCreateViewer(channelId, displayName);
+      getOrCreateViewer(channelId, displayName, isModerator);
       changed = true;
     } else if (type === 'membershipGiftingEvent') {
       const details = snippet.membershipGiftingDetails || {};
@@ -422,7 +422,7 @@ function createYouTubeChatTracker({
       state.members = Math.round(Number(state.members || 0) + count);
       addSupporterTotal(supporterTotals.gifted, displayName, count, true);
 
-      const viewer = getOrCreateViewer(channelId, displayName);
+      const viewer = getOrCreateViewer(channelId, displayName, isModerator);
       viewer.giftedMembers += count;
       changed = true;
     } else if (type === 'giftEvent' && messageId) {
@@ -439,7 +439,7 @@ function createYouTubeChatTracker({
         state.jewels = Math.max(0, Math.round(Number(state.jewels || 0) + deltaJewels));
         addSupporterTotal(supporterTotals.jewels, displayName, deltaJewels, true);
 
-        const viewer = getOrCreateViewer(channelId, displayName);
+        const viewer = getOrCreateViewer(channelId, displayName, isModerator);
         viewer.jewelsAmount = Math.max(0, viewer.jewelsAmount + deltaJewels);
         changed = true;
       }
@@ -646,6 +646,11 @@ function createYouTubeChatTracker({
     const totalMessages = viewers.reduce((sum, v) => sum + Number(v.messages || 0), 0);
     const totalCommands = viewers.reduce((sum, v) => sum + Number(v.commands || 0), 0);
 
+    const moderators = viewers
+      .filter((v) => v.isModerator && (v.messages > 0 || v.commands > 0 || v.greetings > 0))
+      .sort((a, b) => Number(b.messages || 0) - Number(a.messages || 0))
+      .map((v) => v.name);
+
     const sortBy = (fn) =>
       [...viewers]
         .filter((v) => fn(v) > 0)
@@ -660,6 +665,7 @@ function createYouTubeChatTracker({
       totalCommands,
       firstChatter,
       lastChatter,
+      moderators,
       totals: buildToteboardPayload(),
       topChatters: sortBy((v) => v.messages).map((v) => ({
         name: v.name,
