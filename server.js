@@ -26,6 +26,7 @@ const dbx = new Dropbox({
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
 const RECAP_DROPBOX_PATH = '/recap_state.json';
+const SHOP_CONTROL_KEY = process.env.SHOP_CONTROL_KEY || '';
 
 // APP BRAND THEME MAP
 const APP_THEMES = {
@@ -136,6 +137,50 @@ async function getShiftStatsFromDropbox() {
     }
 }
 
+// Normalize shopping item entries into rich objects while preserving item names
+function normalizeShopEntries(rawItems) {
+    if (!Array.isArray(rawItems)) return [];
+    return rawItems.map((entry, idx) => {
+        if (typeof entry === 'string') {
+            return {
+                id: `item_${idx}_${entry.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 18)}`,
+                name: entry.trim(),
+                status: 'pending', // 'pending' | 'checked' | 'subbed' | 'dropped'
+                subName: null,
+                updatedAt: null
+            };
+        }
+        if (entry && typeof entry === 'object') {
+            const cleanName = String(entry.name || entry.label || entry.title || '').trim();
+            const validStatuses = ['pending', 'checked', 'subbed', 'dropped'];
+            const status = validStatuses.includes(entry.status) ? entry.status : 'pending';
+            return {
+                id: entry.id || `item_${idx}_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 18)}`,
+                name: cleanName,
+                status,
+                subName: entry.subName ? String(entry.subName).trim() : null,
+                updatedAt: entry.updatedAt || null
+            };
+        }
+        return null;
+    }).filter(item => item && item.name);
+}
+
+function getDefaultItemsPayload() {
+    return {
+        status: "DELIVERING",
+        merchant: "",
+        appName: "",
+        items: [],
+        shopEntries: [],
+        shopStartedAt: null,
+        shopBonusSeconds: 0,
+        totalCalories: 0,
+        totalProtein: 0,
+        estimatedPrice: 0.00
+    };
+}
+
 // Helper to safely read current items from Dropbox JSON
 async function getCurrentItemsFromDropbox() {
     try {
@@ -143,9 +188,20 @@ async function getCurrentItemsFromDropbox() {
         let contents = fileDownload.result.fileBinary 
             ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8') 
             : fileDownload.result.fileBinary;
-        return JSON.parse(contents);
+        const parsed = JSON.parse(contents);
+        const normalizedEntries = normalizeShopEntries(
+            Array.isArray(parsed.shopEntries) && parsed.shopEntries.length > 0
+                ? parsed.shopEntries
+                : parsed.items
+        );
+        return {
+            ...getDefaultItemsPayload(),
+            ...parsed,
+            items: Array.isArray(parsed.items) ? parsed.items : normalizedEntries.map(e => e.name),
+            shopEntries: normalizedEntries
+        };
     } catch (e) {
-        return { status: "DELIVERING", items: [], totalCalories: 0, totalProtein: 0, estimatedPrice: 0.00 };
+        return getDefaultItemsPayload();
     }
 }
 
@@ -207,6 +263,9 @@ let lastKnownRawMiles = 0.0;
 let currentLat = 37.6017; 
 let currentLon = -122.4868;
 
+// IN-MEMORY SHOPPING STATE CACHE (FAST SYNC FOR MOBILE REMOTE & OVERLAY)
+let cachedShopState = getDefaultItemsPayload();
+
 // IN-MEMORY SUPPORT & TOTEBOARD STATE (HYDRATED FROM DROPBOX)
 let cachedShiftStats = getDefaultStats();
 let toteboardState = {
@@ -262,6 +321,9 @@ const ytTracker = createYouTubeChatTracker({
     const initialStats = await getShiftStatsFromDropbox();
     cachedShiftStats = { ...getDefaultStats(), ...initialStats };
     syncToteboardStateFromStats(cachedShiftStats);
+
+    const initialItems = await getCurrentItemsFromDropbox();
+    cachedShopState = { ...getDefaultItemsPayload(), ...initialItems };
 })();
 
 app.get('/', (req, res) => {
@@ -276,10 +338,165 @@ app.get('/current-city', (req, res) => {
 app.get('/api/current-items', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     try {
+        if (cachedShopState && (cachedShopState.shopEntries.length > 0 || cachedShopState.items.length > 0 || cachedShopState.status === 'SHOPPING')) {
+            return res.json(cachedShopState);
+        }
         let itemsObj = await getCurrentItemsFromDropbox();
-        res.json(itemsObj);
+        cachedShopState = { ...getDefaultItemsPayload(), ...itemsObj };
+        res.json(cachedShopState);
     } catch (err) {
         res.status(500).json({ error: 'Failed to fetch current items' });
+    }
+});
+
+// =========================================================================
+// INTERACTIVE SHOPPING CHECKLIST & TIMER ENDPOINTS (/api/shop/*)
+// =========================================================================
+app.options('/api/shop/action', (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-shop-key');
+    res.sendStatus(204);
+});
+
+app.get('/api/shop/state', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+        if (!cachedShopState || (!cachedShopState.shopEntries.length && !cachedShopState.items.length)) {
+            const fromDbx = await getCurrentItemsFromDropbox();
+            cachedShopState = { ...getDefaultItemsPayload(), ...fromDbx };
+        }
+        res.json({ ok: true, state: cachedShopState, serverNow: Date.now() });
+    } catch (err) {
+        res.status(500).json({ ok: false, error: 'Failed to load shopping state' });
+    }
+});
+
+app.post('/api/shop/action', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+        if (SHOP_CONTROL_KEY) {
+            const providedKey = req.query.key || req.headers['x-shop-key'] || (req.body && req.body.key);
+            if (providedKey !== SHOP_CONTROL_KEY) {
+                return res.status(401).json({ ok: false, error: 'Unauthorized shop control key' });
+            }
+        }
+
+        const { action, id, index, subName, newItemName, seconds, merchant, appName } = req.body || {};
+        if (!action) {
+            return res.status(400).json({ ok: false, error: 'Missing action' });
+        }
+
+        let current = {
+            ...getDefaultItemsPayload(),
+            ...(cachedShopState && (cachedShopState.shopEntries.length || cachedShopState.items.length || cachedShopState.status === 'SHOPPING')
+                ? cachedShopState
+                : await getCurrentItemsFromDropbox())
+        };
+
+        let entries = normalizeShopEntries(
+            Array.isArray(current.shopEntries) && current.shopEntries.length > 0
+                ? current.shopEntries
+                : current.items
+        );
+
+        const findTargetIndex = () => {
+            if (id) {
+                const byId = entries.findIndex(e => e.id === id);
+                if (byId !== -1) return byId;
+            }
+            if (typeof index === 'number' && index >= 0 && index < entries.length) {
+                return index;
+            }
+            return -1;
+        };
+
+        if (action === 'start_shop') {
+            current.status = 'SHOPPING';
+            if (merchant) current.merchant = String(merchant).toUpperCase();
+            if (appName) current.appName = String(appName);
+            current.shopStartedAt = Date.now();
+            current.shopBonusSeconds = 0;
+        } else if (action === 'check') {
+            const idx = findTargetIndex();
+            if (idx !== -1) {
+                entries[idx].status = 'checked';
+                entries[idx].subName = null;
+                entries[idx].updatedAt = Date.now();
+            }
+            if (!current.shopStartedAt) current.shopStartedAt = Date.now();
+            current.status = 'SHOPPING';
+        } else if (action === 'uncheck') {
+            const idx = findTargetIndex();
+            if (idx !== -1) {
+                entries[idx].status = 'pending';
+                entries[idx].subName = null;
+                entries[idx].updatedAt = Date.now();
+            }
+            current.status = 'SHOPPING';
+        } else if (action === 'sub') {
+            const idx = findTargetIndex();
+            const cleanSub = String(subName || '').trim();
+            if (idx !== -1) {
+                entries[idx].status = 'subbed';
+                entries[idx].subName = cleanSub || 'Substituted Item';
+                entries[idx].updatedAt = Date.now();
+            }
+            if (!current.shopStartedAt) current.shopStartedAt = Date.now();
+            current.status = 'SHOPPING';
+        } else if (action === 'drop') {
+            const idx = findTargetIndex();
+            if (idx !== -1) {
+                entries[idx].status = 'dropped';
+                entries[idx].subName = null;
+                entries[idx].updatedAt = Date.now();
+            }
+            if (!current.shopStartedAt) current.shopStartedAt = Date.now();
+            current.status = 'SHOPPING';
+        } else if (action === 'add') {
+            const cleanItem = String(newItemName || '').trim();
+            if (!cleanItem) {
+                return res.status(400).json({ ok: false, error: 'Item name is required' });
+            }
+            entries.push({
+                id: `item_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                name: cleanItem,
+                status: 'pending',
+                subName: null,
+                updatedAt: Date.now()
+            });
+            if (!current.shopStartedAt) current.shopStartedAt = Date.now();
+            current.status = 'SHOPPING';
+        } else if (action === 'add_time') {
+            const addSec = parseInt(seconds, 10);
+            const delta = !isNaN(addSec) ? addSec : 120;
+            if (!current.shopStartedAt) current.shopStartedAt = Date.now();
+            current.shopBonusSeconds = (parseInt(current.shopBonusSeconds || 0, 10) || 0) + delta;
+        } else if (action === 'reset_timer') {
+            current.shopStartedAt = Date.now();
+            current.shopBonusSeconds = 0;
+        } else if (action === 'clear_shop') {
+            current = getDefaultItemsPayload();
+            entries = [];
+        } else {
+            return res.status(400).json({ ok: false, error: `Unknown action: ${action}` });
+        }
+
+        const updatedPayload = {
+            ...current,
+            items: entries.map(e => e.name),
+            shopEntries: entries,
+            updatedAt: Date.now()
+        };
+
+        cachedShopState = updatedPayload;
+        await uploadToDropbox('current_items.json', JSON.stringify(updatedPayload, null, 2));
+        io.emit('items_update', updatedPayload);
+
+        return res.json({ ok: true, state: updatedPayload, serverNow: Date.now() });
+    } catch (err) {
+        console.error('Shop Action Error:', err.message || err);
+        return res.status(500).json({ ok: false, error: 'Failed to process shop action', details: err.message });
     }
 });
 
@@ -290,13 +507,7 @@ async function executeShiftReset() {
         lastUpdated: new Date().toISOString()
     };
 
-    const emptyItemsObject = {
-        status: "DELIVERING",
-        items: [],
-        totalCalories: 0,
-        totalProtein: 0,
-        estimatedPrice: 0.00
-    };
+    const emptyItemsObject = getDefaultItemsPayload();
 
     const emptyOfferObject = {
         pay: "$0.00",
@@ -323,6 +534,7 @@ async function executeShiftReset() {
         await uploadToDropbox(file.name, file.content);
     }
 
+    cachedShopState = emptyItemsObject;
     cachedShiftStats = freshStats;
     syncToteboardStateFromStats(cachedShiftStats);
 
@@ -730,13 +942,20 @@ Rules:
             cachedShiftStats = { ...getDefaultStats(), ...currentStats };
             syncToteboardStateFromStats(cachedShiftStats);
 
+            const shopEntries = normalizeShopEntries(parsedItems);
             const itemsPayload = {
                 status: orderStatus,
+                merchant: merchant || "DELIVERY OFFER",
+                appName,
                 items: parsedItems,
+                shopEntries,
+                shopStartedAt: isShoppingRun ? Date.now() : null,
+                shopBonusSeconds: 0,
                 totalCalories,
                 totalProtein,
                 estimatedPrice: parseFloat(estimatedPrice)
             };
+            cachedShopState = itemsPayload;
 
             const currentOfferPayload = {
                 pay: `$${pay}`,
@@ -776,12 +995,24 @@ Rules:
         } 
         else {
             let existingItemsObj = await getCurrentItemsFromDropbox();
+            let existingEntries = normalizeShopEntries(
+                Array.isArray(existingItemsObj.shopEntries) && existingItemsObj.shopEntries.length > 0
+                    ? existingItemsObj.shopEntries
+                    : existingItemsObj.items
+            );
             let mergedItems = Array.isArray(existingItemsObj.items) ? [...existingItemsObj.items] : [];
 
             parsedItems.forEach(newItem => {
                 const clean = newItem.trim();
                 if (clean && !mergedItems.includes(clean)) {
                     mergedItems.push(clean);
+                    existingEntries.push({
+                        id: `item_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                        name: clean,
+                        status: 'pending',
+                        subName: null,
+                        updatedAt: null
+                    });
                 }
             });
 
@@ -790,14 +1021,20 @@ Rules:
             let cumulativeProtein = (existingItemsObj.totalProtein || 0) + totalProtein;
             let cumulativePrice = (parseFloat(existingItemsObj.estimatedPrice || 0) + parseFloat(estimatedPrice)).toFixed(2);
 
+            const shouldStartTimer = isShoppingRun && (!existingItemsObj.shopStartedAt || existingItemsObj.status !== 'SHOPPING');
             const itemsPayload = {
-                status: orderStatus,
+                ...existingItemsObj,
+                status: isShoppingRun ? 'SHOPPING' : (existingItemsObj.status || orderStatus),
                 items: mergedItems,
+                shopEntries: existingEntries,
+                shopStartedAt: shouldStartTimer ? Date.now() : (existingItemsObj.shopStartedAt || null),
+                shopBonusSeconds: shouldStartTimer ? 0 : (existingItemsObj.shopBonusSeconds || 0),
                 totalCalories: cumulativeCalories,
                 totalProtein: cumulativeProtein,
                 estimatedPrice: parseFloat(cumulativePrice)
             };
 
+            cachedShopState = itemsPayload;
             await uploadToDropbox('current_items.json', JSON.stringify(itemsPayload, null, 2));
 
             // BROADCAST SOCKET UPDATE TO LIVE OVERLAYS
@@ -806,7 +1043,7 @@ Rules:
             return res.json({
                 status: 'success',
                 type: 'ITEMS_ONLY',
-                data: { orderStatus, items: mergedItems, totalCalories: cumulativeCalories, totalProtein: cumulativeProtein, estimatedPrice: `$${cumulativePrice}` }
+                data: { orderStatus: itemsPayload.status, items: mergedItems, totalCalories: cumulativeCalories, totalProtein: cumulativeProtein, estimatedPrice: `$${cumulativePrice}` }
             });
         }
 
@@ -851,13 +1088,8 @@ app.post('/remove-offer', async (req, res) => {
         cachedShiftStats = { ...getDefaultStats(), ...currentStats };
         syncToteboardStateFromStats(cachedShiftStats);
 
-        const emptyItemsObject = {
-            status: "DELIVERING",
-            items: [],
-            totalCalories: 0,
-            totalProtein: 0,
-            estimatedPrice: 0.00
-        };
+        const emptyItemsObject = getDefaultItemsPayload();
+        cachedShopState = emptyItemsObject;
 
         const emptyOfferObject = {
             pay: "$0.00",
@@ -1133,7 +1365,7 @@ app.post('/api/toteboard/reset', async (req, res) => {
     try {
         const resetStats = await executeShiftReset();
         await ytTracker.resetShiftStats();
-        io.emit('items_update', { status: "DELIVERING", items: [], totalCalories: 0, totalProtein: 0, estimatedPrice: 0.00 });
+        io.emit('items_update', getDefaultItemsPayload());
         console.log('[Tote Board Reset] Cleared shift earnings, chat/recap stats & offer history (Car telemetry untouched)');
         res.json({ status: 'success', data: resetStats });
     } catch (err) {
@@ -1217,13 +1449,8 @@ async function checkAndCleanScanningStatus() {
         if ((status === 'scanning' || status === 'charging') && lastCleanedStatus !== status) {
             lastCleanedStatus = status;
 
-            const emptyItemsObject = {
-                status: "DELIVERING",
-                items: [],
-                totalCalories: 0,
-                totalProtein: 0,
-                estimatedPrice: 0.00
-            };
+            const emptyItemsObject = getDefaultItemsPayload();
+            cachedShopState = emptyItemsObject;
 
             const emptyOfferObject = {
                 pay: "$0.00",
