@@ -656,7 +656,10 @@ function createYouTubeChatTracker({
 
   function stopStream() {
     isRunning = false;
-    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     if (abortController) {
       abortController.abort();
       abortController = null;
@@ -711,9 +714,10 @@ function createYouTubeChatTracker({
     };
   }
 
-  initPersistedRecap();
+  const ready = initPersistedRecap();
 
   return {
+    ready,
     startStream,
     stopStream,
     resolveLiveChatIdFromVideoId,
