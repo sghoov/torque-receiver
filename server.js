@@ -316,6 +316,24 @@ const ytTracker = createYouTubeChatTracker({
     io
 });
 
+async function autoAttachLiveChatOnBoot() {
+    try {
+        // Give initPersistedRecap() time to hydrate saved broadcast/recap state first
+        await new Promise((r) => setTimeout(r, 2500));
+        const found = await ytTracker.findActiveOrUpcomingBroadcast();
+        if (!found || !found.activeLiveChatId) {
+            console.log('[YT Auto-Attach] No active or upcoming broadcast on boot.');
+            return;
+        }
+        const started = ytTracker.startStream(found.activeLiveChatId, { resetPrevious: false });
+        console.log(
+            `[YT Auto-Attach] Attached (${found.status}) to "${found.title}" (${found.videoId}) | resetPreviousApplied=${started.resetPreviousApplied}`
+        );
+    } catch (err) {
+        console.warn('[YT Auto-Attach] Skipped on boot:', err.message || err);
+    }
+}
+
 // Hydrate initial state from Dropbox on boot
 (async () => {
     const initialStats = await getShiftStatsFromDropbox();
@@ -1378,14 +1396,16 @@ app.post('/api/toteboard/reset', async (req, res) => {
 app.post('/api/youtube/chat/start', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     try {
-        let { liveChatId, videoId } = req.body || {};
+        let { liveChatId, videoId, resetPrevious } = req.body || {};
         if (!liveChatId && videoId) {
             liveChatId = await ytTracker.resolveLiveChatIdFromVideoId(videoId);
         }
         if (!liveChatId) {
             return res.status(400).json({ ok: false, error: 'Provide liveChatId or videoId' });
         }
-        const status = ytTracker.startStream(liveChatId);
+        const status = ytTracker.startStream(liveChatId, {
+            resetPrevious: resetPrevious !== undefined ? resetPrevious : 'auto'
+        });
         res.json({ ok: true, ...status });
     } catch (err) {
         console.error('YouTube chat start error:', err.message || err);
@@ -1397,6 +1417,7 @@ app.post('/api/youtube/chat/start', async (req, res) => {
 app.post('/api/youtube/chat/auto-start', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     try {
+        const { resetPrevious } = req.body || {};
         const found = await ytTracker.findActiveOrUpcomingBroadcast();
         if (!found) {
             return res.status(404).json({
@@ -1404,7 +1425,9 @@ app.post('/api/youtube/chat/auto-start', async (req, res) => {
                 error: 'No active or upcoming YouTube live broadcast found'
             });
         }
-        const started = ytTracker.startStream(found.activeLiveChatId);
+        const started = ytTracker.startStream(found.activeLiveChatId, {
+            resetPrevious: resetPrevious !== undefined ? resetPrevious : false
+        });
         return res.json({
             ok: true,
             broadcastStatus: found.status,
@@ -1491,4 +1514,5 @@ setInterval(checkAndCleanScanningStatus, 3000);
 const PORT = process.env.PORT || 3000;
 http.listen(PORT, () => {
     console.log(`Server listening on port ${PORT}`);
+    autoAttachLiveChatOnBoot();
 });
