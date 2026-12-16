@@ -33,6 +33,7 @@ function createYouTubeChatTracker({
   let tokenExpiresAt = 0;
 
   const giftComboByMessageId = new Map();
+  const countedGiftDrops = new Set();
   const viewerStats = new Map();
 
   const supporterTotals = {
@@ -274,6 +275,7 @@ function createYouTubeChatTracker({
 
   function clearRecapMaps() {
     giftComboByMessageId.clear();
+    countedGiftDrops.clear();
     viewerStats.clear();
     supporterTotals.superchats.clear();
     supporterTotals.tips.clear();
@@ -411,13 +413,24 @@ function createYouTubeChatTracker({
         viewer.superchatsAmount = Number((viewer.superchatsAmount + dollars).toFixed(2));
         changed = true;
       }
-    } else if (type === 'newSponsorEvent') {
+    } else if (type === 'newSponsorEvent' || type === 'memberMilestoneChatEvent') {
+      console.log('[YT Membership Event]', type, JSON.stringify(snippet));
       state.members = Math.round(Number(state.members || 0) + 1);
       getOrCreateViewer(channelId, displayName, isModerator);
       changed = true;
     } else if (type === 'membershipGiftingEvent') {
+      console.log('[YT Membership Event]', type, JSON.stringify(snippet));
       const details = snippet.membershipGiftingDetails || {};
-      const count = Math.max(1, parseInt(details.giftMembershipsCount || 1, 10) || 1);
+      const rawCount =
+        details.giftMembershipsCount ??
+        details.giftMembershipCount ??
+        details.count ??
+        1;
+      const count = Math.max(1, parseInt(rawCount, 10) || 1);
+
+      if (messageId) {
+        countedGiftDrops.add(messageId);
+      }
 
       state.members = Math.round(Number(state.members || 0) + count);
       addSupporterTotal(supporterTotals.gifted, displayName, count, true);
@@ -425,6 +438,16 @@ function createYouTubeChatTracker({
       const viewer = getOrCreateViewer(channelId, displayName, isModerator);
       viewer.giftedMembers += count;
       changed = true;
+    } else if (type === 'giftMembershipReceivedEvent') {
+      console.log('[YT Membership Event]', type, JSON.stringify(snippet));
+      const details = snippet.giftMembershipReceivedDetails || {};
+      const parentGiftId = details.associatedMembershipGiftingMessageId || '';
+
+      if (!parentGiftId || !countedGiftDrops.has(parentGiftId)) {
+        state.members = Math.round(Number(state.members || 0) + 1);
+        getOrCreateViewer(channelId, displayName, isModerator);
+        changed = true;
+      }
     } else if (type === 'giftEvent' && messageId) {
       const giftDetails = snippet.giftDetails || {};
       const jewelsAmount = Math.max(0, parseInt(giftDetails.jewelsAmount || 0, 10) || 0);
