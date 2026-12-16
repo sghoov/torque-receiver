@@ -559,7 +559,7 @@ function createYouTubeChatTracker({
   async function streamLoop() {
     while (isRunning && activeLiveChatId) {
       abortController = new AbortController();
-      let pollDelayMs = 2000;
+      let pollDelayMs = 8000;
 
       try {
         const headers = await getAuthHeaders();
@@ -589,14 +589,14 @@ function createYouTubeChatTracker({
         if (!res.ok) {
           const errText = await res.text();
           console.error('[YT Chat Poll] HTTP error:', res.status, errText);
-          await new Promise((r) => setTimeout(r, 5000));
+          await new Promise((r) => setTimeout(r, 8000));
           continue;
         }
 
         const data = await res.json();
 
         if (data.pollingIntervalMillis) {
-          pollDelayMs = Math.max(1000, Number(data.pollingIntervalMillis));
+          pollDelayMs = Math.max(8000, Number(data.pollingIntervalMillis));
         }
 
         if (Array.isArray(data.items) && data.items.length > 0) {
@@ -618,7 +618,7 @@ function createYouTubeChatTracker({
       } catch (err) {
         if (!isRunning || err.name === 'AbortError') break;
         console.error('[YT Chat Poll] Error, retrying:', err.message);
-        pollDelayMs = 3000;
+        pollDelayMs = 8000;
       }
 
       if (!isRunning) break;
@@ -636,7 +636,8 @@ function createYouTubeChatTracker({
     stopStream();
 
     const isNewBroadcast = Boolean(lastBroadcastChatId && lastBroadcastChatId !== cleanChatId);
-    if (resetPrevious === true || (resetPrevious === 'auto' && isNewBroadcast)) {
+    const shouldReset = resetPrevious === true || (resetPrevious !== false && isNewBroadcast);
+    if (shouldReset) {
       clearRecapMaps();
     }
 
@@ -649,7 +650,7 @@ function createYouTubeChatTracker({
     return {
       activeLiveChatId,
       running: true,
-      resetPreviousApplied: resetPrevious === true || (resetPrevious === 'auto' && isNewBroadcast)
+      resetPreviousApplied: shouldReset
     };
   }
 
