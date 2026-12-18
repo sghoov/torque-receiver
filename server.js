@@ -11,6 +11,17 @@ const { Dropbox } = require('dropbox');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { createYouTubeChatTracker } = require('./youtube-chat-tracker');
 
+// Global CORS & preflight support for GitHub Pages control deck and widgets
+app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-shop-key');
+    if (req.method === 'OPTIONS') {
+        return res.sendStatus(204);
+    }
+    next();
+});
+
 // Middleware for JSON/base64 payload support
 app.use(express.json({ limit: '20mb' }));
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
@@ -27,6 +38,7 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
 const RECAP_DROPBOX_PATH = '/recap_state.json';
 const SHOP_CONTROL_KEY = process.env.SHOP_CONTROL_KEY || '';
+const YOUTUBE_CHANNEL_ID = process.env.YOUTUBE_CHANNEL_ID || 'UCVj0qbUz2NhcZrZ5VmnbiyQ';
 
 // APP BRAND THEME MAP
 const APP_THEMES = {
@@ -320,6 +332,10 @@ async function autoAttachLiveChatOnBoot() {
     try {
         // Give initPersistedRecap() time to hydrate saved broadcast/recap state first
         await new Promise((r) => setTimeout(r, 2500));
+        if (!process.env.YOUTUBE_REFRESH_TOKEN) {
+            console.log('[YT Auto-Attach] Skipped on boot (no OAuth refresh token configured).');
+            return;
+        }
         const found = await ytTracker.findActiveOrUpcomingBroadcast();
         if (!found || !found.activeLiveChatId) {
             console.log('[YT Auto-Attach] No active or upcoming broadcast on boot.');
@@ -354,7 +370,6 @@ app.get('/current-city', (req, res) => {
 
 // Current Items API Endpoint for Widget Sync on Load
 app.get('/api/current-items', async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     try {
         if (cachedShopState && (cachedShopState.shopEntries.length > 0 || cachedShopState.items.length > 0 || cachedShopState.status === 'SHOPPING')) {
             return res.json(cachedShopState);
@@ -370,15 +385,7 @@ app.get('/api/current-items', async (req, res) => {
 // =========================================================================
 // INTERACTIVE SHOPPING CHECKLIST & TIMER ENDPOINTS (/api/shop/*)
 // =========================================================================
-app.options('/api/shop/action', (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-shop-key');
-    res.sendStatus(204);
-});
-
 app.get('/api/shop/state', async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     try {
         if (!cachedShopState || (!cachedShopState.shopEntries.length && !cachedShopState.items.length)) {
             const fromDbx = await getCurrentItemsFromDropbox();
@@ -391,7 +398,6 @@ app.get('/api/shop/state', async (req, res) => {
 });
 
 app.post('/api/shop/action', async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     try {
         if (SHOP_CONTROL_KEY) {
             const providedKey = req.query.key || req.headers['x-shop-key'] || (req.body && req.body.key);
@@ -1205,7 +1211,6 @@ app.post('/add-tip', async (req, res) => {
 
 // iOS Shortcut endpoint for Cash App / Venmo / Zelle / PayPal tips + optional donor name
 app.post('/api/donations/shortcut', async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     try {
         const { amount, donor } = req.body || {};
         const tipAmount = parseFloat(amount || 0);
@@ -1231,9 +1236,6 @@ app.post('/api/donations/shortcut', async (req, res) => {
 });
 
 app.get('/api/toteboard', async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST');
-
     try {
         let stats = await getShiftStatsFromDropbox();
         cachedShiftStats = { ...getDefaultStats(), ...stats };
@@ -1285,7 +1287,6 @@ app.get('/api/toteboard', async (req, res) => {
 });
 
 app.post('/api/toteboard/add-donation', async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     try {
         const { type, amount, donor, giftedCount } = req.body || {};
         const addAmount = parseFloat(amount || 0);
@@ -1379,7 +1380,6 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
 });
 
 app.post('/api/toteboard/reset', async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     try {
         const resetStats = await executeShiftReset();
         await ytTracker.resetShiftStats();
@@ -1394,7 +1394,6 @@ app.post('/api/toteboard/reset', async (req, res) => {
 
 // Start tracking YouTube Live Chat by videoId or liveChatId
 app.post('/api/youtube/chat/start', async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     try {
         let { liveChatId, videoId, resetPrevious } = req.body || {};
         if (!liveChatId && videoId) {
@@ -1413,9 +1412,8 @@ app.post('/api/youtube/chat/start', async (req, res) => {
     }
 });
 
-// Auto-detect active or scheduled upcoming broadcast and start tracking
+// Auto-detect active or scheduled upcoming broadcast and start tracking (OAuth)
 app.post('/api/youtube/chat/auto-start', async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     try {
         const { resetPrevious } = req.body || {};
         const found = await ytTracker.findActiveOrUpcomingBroadcast();
@@ -1442,15 +1440,66 @@ app.post('/api/youtube/chat/auto-start', async (req, res) => {
     }
 });
 
+// API-key-only auto-detect for active public live streams (no OAuth refresh token required)
+app.post('/api/youtube/chat/auto-start-key', async (req, res) => {
+    try {
+        const apiKey = process.env.YOUTUBE_API_KEY;
+        const channelId = req.body?.channelId || YOUTUBE_CHANNEL_ID;
+        if (!apiKey) {
+            return res.status(400).json({ ok: false, error: 'Missing YOUTUBE_API_KEY' });
+        }
+
+        const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
+        searchUrl.searchParams.set('part', 'id,snippet');
+        searchUrl.searchParams.set('channelId', channelId);
+        searchUrl.searchParams.set('eventType', 'live');
+        searchUrl.searchParams.set('type', 'video');
+        searchUrl.searchParams.set('maxResults', '1');
+        searchUrl.searchParams.set('key', apiKey);
+
+        const searchRes = await fetch(searchUrl.toString());
+        const searchData = await searchRes.json();
+        if (!searchRes.ok) {
+            return res.status(searchRes.status).json({
+                ok: false,
+                error: `YouTube search.list error: ${JSON.stringify(searchData)}`
+            });
+        }
+
+        const item = searchData?.items?.[0];
+        const videoId = item?.id?.videoId;
+        if (!videoId) {
+            return res.status(404).json({
+                ok: false,
+                error: 'No active public live stream found on channel right now.'
+            });
+        }
+
+        const activeLiveChatId = await ytTracker.resolveLiveChatIdFromVideoId(videoId);
+        const started = ytTracker.startStream(activeLiveChatId, {
+            resetPrevious: req.body?.resetPrevious ?? false
+        });
+
+        return res.json({
+            ok: true,
+            broadcastStatus: 'live',
+            videoId,
+            title: item?.snippet?.title || '',
+            ...started
+        });
+    } catch (err) {
+        console.error('[YT Auto-Start Key] Error:', err.message || err);
+        return res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
 app.post('/api/youtube/chat/stop', (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     ytTracker.stopStream();
     res.json({ ok: true, running: false });
 });
 
 // End-of-stream recap data (top chatters, greeters, toy players, supers, tips, gifted members, jewels)
 app.get('/api/recap', (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     const topN = Math.max(1, Math.min(20, parseInt(req.query.top || '5', 10) || 5));
     res.json(ytTracker.getRecapData(topN));
 });
