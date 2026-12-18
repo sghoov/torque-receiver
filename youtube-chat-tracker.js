@@ -7,7 +7,28 @@ const path = require('path');
 const GREETING_REGEX =
   /^(hi+|hey+|hello+|yo+|sup+|what'?s up|good (morning|afternoon|evening|night)|rollin'?|we'?re rollin'?|o7|👋|🙌)\b/i;
 
+const BOT_HANDLES = new Set([
+  '@streamlabs',
+  '@streamelements',
+  '@nightbot',
+  '@moobot',
+  '@fossabot',
+  '@wizebot',
+  '@pretzelrocks',
+  '@soundalerts'
+]);
+
 const DEFAULT_RECAP_CACHE_FILE = path.join(__dirname, 'recap-state.json');
+
+function normalizeHandle(name = '') {
+  const cleaned = String(name || '').trim().toLowerCase();
+  return cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
+}
+
+function isBotViewer(viewer) {
+  if (!viewer) return false;
+  return BOT_HANDLES.has(normalizeHandle(viewer.name));
+}
 
 function createYouTubeChatTracker({
   getToteboardState,
@@ -34,6 +55,7 @@ function createYouTubeChatTracker({
 
   const giftComboByMessageId = new Map();
   const countedGiftDrops = new Set();
+  const processedMessageIds = new Set();
   const viewerStats = new Map();
 
   const supporterTotals = {
@@ -43,12 +65,25 @@ function createYouTubeChatTracker({
     jewels: new Map()
   };
 
+  function rememberMessageId(messageId) {
+    if (!messageId) return false;
+    const id = String(messageId);
+    if (processedMessageIds.has(id)) return true;
+    processedMessageIds.add(id);
+    if (processedMessageIds.size > 5000) {
+      const oldest = processedMessageIds.values().next().value;
+      processedMessageIds.delete(oldest);
+    }
+    return false;
+  }
+
   function exportRecapSnapshot() {
     return {
       savedAt: new Date().toISOString(),
       lastBroadcastChatId: activeLiveChatId || lastBroadcastChatId || null,
       firstChatter,
       lastChatter,
+      countedGiftDrops: Array.from(countedGiftDrops).slice(-1000),
       viewerStats: Array.from(viewerStats.entries()),
       supporterTotals: {
         superchats: Array.from(supporterTotals.superchats.entries()),
@@ -67,6 +102,13 @@ function createYouTubeChatTracker({
     }
     firstChatter = snapshot.firstChatter || null;
     lastChatter = snapshot.lastChatter || null;
+
+    countedGiftDrops.clear();
+    if (Array.isArray(snapshot.countedGiftDrops)) {
+      for (const dropId of snapshot.countedGiftDrops) {
+        if (dropId) countedGiftDrops.add(String(dropId));
+      }
+    }
 
     if (Array.isArray(snapshot.viewerStats)) {
       viewerStats.clear();
@@ -276,6 +318,7 @@ function createYouTubeChatTracker({
   function clearRecapMaps() {
     giftComboByMessageId.clear();
     countedGiftDrops.clear();
+    processedMessageIds.clear();
     viewerStats.clear();
     supporterTotals.superchats.clear();
     supporterTotals.tips.clear();
@@ -359,11 +402,17 @@ function createYouTubeChatTracker({
 
     const messageId = msg.id;
     const snippet = msg.snippet;
+    const type = snippet.type;
+
+    // giftEvent supports progressive combo deltas on the same messageId; all other events deduplicate strictly
+    if (type !== 'giftEvent' && rememberMessageId(messageId)) {
+      return false;
+    }
+
     const author = msg.authorDetails || {};
     const channelId = snippet.authorChannelId || author.channelId || author.displayName || 'viewer';
     const displayName = author.displayName || 'Viewer';
     const isModerator = Boolean(author.isChatModerator);
-    const type = snippet.type;
     const state = getToteboardState();
     let changed = false;
 
@@ -429,7 +478,7 @@ function createYouTubeChatTracker({
       const count = Math.max(1, parseInt(rawCount, 10) || 1);
 
       if (messageId) {
-        countedGiftDrops.add(messageId);
+        countedGiftDrops.add(String(messageId));
       }
 
       state.members = Math.round(Number(state.members || 0) + count);
@@ -441,7 +490,9 @@ function createYouTubeChatTracker({
     } else if (type === 'giftMembershipReceivedEvent') {
       console.log('[YT Membership Event]', type, JSON.stringify(snippet));
       const details = snippet.giftMembershipReceivedDetails || {};
-      const parentGiftId = details.associatedMembershipGiftingMessageId || '';
+      const parentGiftId = details.associatedMembershipGiftingMessageId
+        ? String(details.associatedMembershipGiftingMessageId)
+        : '';
 
       if (!parentGiftId || !countedGiftDrops.has(parentGiftId)) {
         state.members = Math.round(Number(state.members || 0) + 1);
@@ -669,17 +720,18 @@ function createYouTubeChatTracker({
 
   function getRecapData(topN = 5) {
     const viewers = Array.from(viewerStats.values());
-    const chatParticipants = viewers.filter((v) => v.messages > 0);
+    const humanViewers = viewers.filter((v) => !isBotViewer(v));
+    const chatParticipants = humanViewers.filter((v) => v.messages > 0);
     const totalMessages = viewers.reduce((sum, v) => sum + Number(v.messages || 0), 0);
     const totalCommands = viewers.reduce((sum, v) => sum + Number(v.commands || 0), 0);
 
-    const moderators = viewers
+    const moderators = humanViewers
       .filter((v) => v.isModerator && (v.messages > 0 || v.commands > 0 || v.greetings > 0))
       .sort((a, b) => Number(b.messages || 0) - Number(a.messages || 0))
       .map((v) => v.name);
 
-    const sortBy = (fn) =>
-      [...viewers]
+    const sortBy = (fn, pool = humanViewers) =>
+      [...pool]
         .filter((v) => fn(v) > 0)
         .sort((a, b) => fn(b) - fn(a))
         .slice(0, topN);
@@ -694,15 +746,15 @@ function createYouTubeChatTracker({
       lastChatter,
       moderators,
       totals: buildToteboardPayload(),
-      topChatters: sortBy((v) => v.messages).map((v) => ({
+      topChatters: sortBy((v) => v.messages, humanViewers).map((v) => ({
         name: v.name,
         messages: v.messages
       })),
-      topGreeters: sortBy((v) => v.greetings).map((v) => ({
+      topGreeters: sortBy((v) => v.greetings, humanViewers).map((v) => ({
         name: v.name,
         greetings: v.greetings
       })),
-      topToyPlayers: sortBy((v) => v.commands).map((v) => ({
+      topToyPlayers: sortBy((v) => v.commands, humanViewers).map((v) => ({
         name: v.name,
         commands: v.commands,
         favoriteCommands: v.favoriteCommands
