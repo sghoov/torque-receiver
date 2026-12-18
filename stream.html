@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Papa Gigs — Stream Control Deck</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;700;800&family=Orbitron:wght@700;900&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #07090d;
+      --panel: #10151f;
+      --panel-2: #161d2b;
+      --border: #253046;
+      --text: #f4f7fb;
+      --muted: #8e9bb3;
+      --red: #ff2e2e;
+      --cyan: #00e5ff;
+      --green: #19e68c;
+      --amber: #ffb020;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    body {
+      margin: 0;
+      padding: 16px;
+      background: radial-gradient(circle at top, #141c2c 0%, var(--bg) 62%);
+      color: var(--text);
+      font-family: 'Inter', system-ui, sans-serif;
+      min-height: 100vh;
+    }
+
+    .wrap {
+      max-width: 540px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--red);
+    }
+
+    h1 {
+      margin: 0;
+      font-family: 'Orbitron', sans-serif;
+      font-size: 1.05rem;
+      letter-spacing: 0.06em;
+    }
+
+    .tagline {
+      font-size: 0.78rem;
+      color: var(--cyan);
+      font-weight: 700;
+      margin-top: 2px;
+    }
+
+    .pill {
+      font-size: 0.72rem;
+      font-weight: 800;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: rgba(0, 229, 255, 0.12);
+      color: var(--cyan);
+      border: 1px solid rgba(0, 229, 255, 0.35);
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card-title {
+      font-size: 0.75rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+
+    label {
+      font-size: 0.78rem;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    input {
+      width: 100%;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      font-size: 0.95rem;
+      font-family: inherit;
+    }
+
+    input:focus {
+      outline: none;
+      border-color: var(--cyan);
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .row-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    button {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 13px 12px;
+      border-radius: 11px;
+      font-weight: 800;
+      font-size: 0.88rem;
+      cursor: pointer;
+      transition: transform 0.06s ease, opacity 0.15s ease;
+    }
+
+    button:active { transform: scale(0.97); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-cyan {
+      background: rgba(0, 229, 255, 0.16);
+      border-color: var(--cyan);
+      color: var(--cyan);
+    }
+
+    .btn-green {
+      background: rgba(25, 230, 140, 0.16);
+      border-color: var(--green);
+      color: var(--green);
+    }
+
+    .btn-amber {
+      background: rgba(255, 176, 32, 0.16);
+      border-color: var(--amber);
+      color: var(--amber);
+    }
+
+    .btn-red {
+      background: rgba(255, 46, 46, 0.18);
+      border-color: var(--red);
+      color: #ff8080;
+    }
+
+    .log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      line-height: 1.45;
+      background: #06080c;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      min-height: 68px;
+      max-height: 180px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: var(--green);
+    }
+
+    .log.err { color: #ff7b7b; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>PAPA GIGS DECK</h1>
+        <div class="tagline">We're rollin' — Mobile Control</div>
+      </div>
+      <div class="pill" id="statusPill">READY</div>
+    </header>
+
+    <section class="card">
+      <div class="card-title">YouTube Stream / Chat Tracker</div>
+      <label>
+        Video ID or Live Chat ID
+        <input id="streamIdInput" type="text" placeholder="e.g. dQw4w9WgXcQ or Cg0KC..." autocomplete="off" />
+      </label>
+      <div class="row">
+        <button class="btn-green" id="autoStartBtn">Auto-Detect Live</button>
+        <button class="btn-cyan" id="attachIdBtn">Attach ID</button>
+      </div>
+      <div class="row">
+        <button id="stopChatBtn">Stop Chat Poll</button>
+        <button id="checkRecapBtn">Check /api/recap</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Shift &amp; Telemetry Controls</div>
+      <div class="row">
+        <button class="btn-amber" id="resetRangeBtn">Reset Range (70mi)</button>
+        <button class="btn-amber" id="fullRangeResetBtn">Reset Clock + Miles</button>
+      </div>
+      <div class="row">
+        <button id="undoOfferBtn">Undo Last Offer</button>
+        <button class="btn-red" id="resetShiftBtn">Reset Full Shift</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Quick Shortcut Tip</div>
+      <div class="row">
+        <input id="donorInput" type="text" placeholder="Donor (optional)" />
+        <input id="tipAmountInput" type="number" step="0.01" min="0.01" placeholder="Amount ($)" />
+      </div>
+      <div class="row-3">
+        <button class="btn-green" data-tip="5">+$5</button>
+        <button class="btn-green" data-tip="10">+$10</button>
+        <button class="btn-green" id="sendCustomTipBtn">Send Tip</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Backend Endpoint</div>
+      <label>
+        Server Base URL
+        <input id="baseUrlInput" type="url" value="https://torque-receiver.onrender.com" />
+      </label>
+      <div class="log" id="logBox">Deck initialized.</div>
+    </section>
+  </div>
+
+  <script>
+    const STORAGE_KEY_URL = 'papa_gigs_base_url';
+    const STORAGE_KEY_STREAM = 'papa_gigs_stream_id';
+
+    const baseUrlInput = document.getElementById('baseUrlInput');
+    const streamIdInput = document.getElementById('streamIdInput');
+    const donorInput = document.getElementById('donorInput');
+    const tipAmountInput = document.getElementById('tipAmountInput');
+    const logBox = document.getElementById('logBox');
+    const statusPill = document.getElementById('statusPill');
+
+    baseUrlInput.value = localStorage.getItem(STORAGE_KEY_URL) || 'https://torque-receiver.onrender.com';
+    streamIdInput.value = localStorage.getItem(STORAGE_KEY_STREAM) || '';
+
+    baseUrlInput.addEventListener('change', () => {
+      localStorage.setItem(STORAGE_KEY_URL, baseUrlInput.value.trim().replace(/\/+$/, ''));
+    });
+
+    streamIdInput.addEventListener('change', () => {
+      localStorage.setItem(STORAGE_KEY_STREAM, streamIdInput.value.trim());
+    });
+
+    function baseUrl() {
+      return (baseUrlInput.value || 'https://torque-receiver.onrender.com').trim().replace(/\/+$/, '');
+    }
+
+    function log(msg, isErr = false) {
+      const ts = new Date().toLocaleTimeString();
+      logBox.classList.toggle('err', isErr);
+      logBox.textContent = `[${ts}] ${msg}\n` + logBox.textContent;
+      statusPill.textContent = isErr ? 'ERROR' : 'OK';
+    }
+
+    async function callApi(path, options = {}) {
+      const res = await fetch(`${baseUrl()}${path}`, {
+        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+        ...options
+      });
+      const text = await res.text();
+      let data = text;
+      try { data = JSON.parse(text); } catch (_) {}
+      if (!res.ok) {
+        throw new Error(`${res.status}: ${typeof data === 'string' ? data : JSON.stringify(data)}`);
+      }
+      return data;
+    }
+
+    document.getElementById('autoStartBtn').addEventListener('click', async () => {
+      try {
+        const data = await callApi('/api/youtube/chat/auto-start', {
+          method: 'POST',
+          body: JSON.stringify({ resetPrevious: false })
+        });
+        if (data.videoId) {
+          streamIdInput.value = data.videoId;
+          localStorage.setItem(STORAGE_KEY_STREAM, data.videoId);
+        }
+        log(`Auto-attached (${data.broadcastStatus}): ${data.title || data.activeLiveChatId}`);
+      } catch (err) {
+        log(err.message, true);
+      }
+    });
+
+    document.getElementById('attachIdBtn').addEventListener('click', async () => {
+      const raw = streamIdInput.value.trim();
+      if (!raw) return log('Enter a Video ID or Live Chat ID first.', true);
+      localStorage.setItem(STORAGE_KEY_STREAM, raw);
+
+      const looksLikeVideoId = /^[A-Za-z0-9_-]{11}$/.test(raw);
+      const payload = looksLikeVideoId
+        ? { videoId: raw, resetPrevious: 'auto' }
+        : { liveChatId: raw, resetPrevious: 'auto' };
+
+      try {
+        const data = await callApi('/api/youtube/chat/start', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+        log(`Attached chat: ${data.activeLiveChatId} (resetPreviousApplied=${data.resetPreviousApplied})`);
+      } catch (err) {
+        log(err.message, true);
+      }
+    });
+
+    document.getElementById('stopChatBtn').addEventListener('click', async () => {
+      try {
+        await callApi('/api/youtube/chat/stop', { method: 'POST', body: '{}' });
+        log('YouTube chat polling stopped.');
+      } catch (err) {
+        log(err.message, true);
+      }
+    });
+
+    document.getElementById('checkRecapBtn').addEventListener('click', async () => {
+      try {
+        const data = await callApi('/api/recap?top=3');
+        log(`Recap: ${data.uniqueChatters} chatters, ${data.totalMessages} msgs, running=${data.running}`);
+      } catch (err) {
+        log(err.message, true);
+      }
+    });
+
+    document.getElementById('resetRangeBtn').addEventListener('click', async () => {
+      try {
+        const msg = await callApi('/update-range?reset=true');
+        log(String(msg));
+      } catch (err) {
+        log(err.message, true);
+      }
+    });
+
+    document.getElementById('fullRangeResetBtn').addEventListener('click', async () => {
+      try {
+        const msg = await callApi('/update-range?fullReset=true');
+        log(String(msg));
+      } catch (err) {
+        log(err.message, true);
+      }
+    });
+
+    document.getElementById('undoOfferBtn').addEventListener('click', async () => {
+      try {
+        const data = await callApi('/remove-offer', { method: 'POST', body: '{}' });
+        log(data.message || 'Last offer removed.');
+      } catch (err) {
+        log(err.message, true);
+      }
+    });
+
+    let resetArmed = false;
+    const resetShiftBtn = document.getElementById('resetShiftBtn');
+    resetShiftBtn.addEventListener('click', async () => {
+      if (!resetArmed) {
+        resetArmed = true;
+        resetShiftBtn.textContent = 'Tap Again to WIPE';
+        setTimeout(() => {
+          resetArmed = false;
+          resetShiftBtn.textContent = 'Reset Full Shift';
+        }, 4000);
+        return;
+      }
+      resetArmed = false;
+      resetShiftBtn.textContent = 'Reset Full Shift';
+      try {
+        const data = await callApi('/reset-shift');
+        log(data.message || 'Shift reset complete.');
+      } catch (err) {
+        log(err.message, true);
+      }
+    });
+
+    async function sendTip(amount) {
+      const num = parseFloat(amount);
+      if (!Number.isFinite(num) || num <= 0) return log('Enter a valid tip amount.', true);
+      try {
+        await callApi('/api/donations/shortcut', {
+          method: 'POST',
+          body: JSON.stringify({
+            amount: num,
+            donor: donorInput.value.trim() || 'Supporter'
+          })
+        });
+        log(`Recorded $${num.toFixed(2)} shortcut tip.`);
+        tipAmountInput.value = '';
+      } catch (err) {
+        log(err.message, true);
+      }
+    }
+
+    document.querySelectorAll('[data-tip]').forEach((btn) => {
+      btn.addEventListener('click', () => sendTip(btn.dataset.tip));
+    });
+    document.getElementById('sendCustomTipBtn').addEventListener('click', () => sendTip(tipAmountInput.value));
+  </script>
+</body>
+</html>
