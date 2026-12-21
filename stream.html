@@ -281,17 +281,30 @@
     }
 
     async function callApi(path, options = {}) {
-      const res = await fetch(`${baseUrl()}${path}`, {
-        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-        ...options
-      });
-      const text = await res.text();
-      let data = text;
-      try { data = JSON.parse(text); } catch (_) {}
-      if (!res.ok) {
-        throw new Error(`${res.status}: ${typeof data === 'string' ? data : JSON.stringify(data)}`);
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      statusPill.textContent = 'BUSY';
+      try {
+        const res = await fetch(`${baseUrl()}${path}`, {
+          headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+          signal: controller.signal,
+          ...options
+        });
+        const text = await res.text();
+        let data = text;
+        try { data = JSON.parse(text); } catch (_) {}
+        if (!res.ok) {
+          throw new Error(`${res.status}: ${typeof data === 'string' ? data : JSON.stringify(data)}`);
+        }
+        return data;
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new Error('Request timed out (Render may be waking up).');
+        }
+        throw err;
+      } finally {
+        clearTimeout(timeoutId);
       }
-      return data;
     }
 
     document.getElementById('autoStartBtn').addEventListener('click', async () => {
