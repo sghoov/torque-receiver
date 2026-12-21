@@ -157,7 +157,7 @@ function normalizeShopEntries(rawItems) {
             return {
                 id: `item_${idx}_${entry.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 18)}`,
                 name: entry.trim(),
-                status: 'pending', // 'pending' | 'checked' | 'subbed' | 'dropped'
+                status: 'pending',
                 subName: null,
                 updatedAt: null
             };
@@ -330,12 +330,7 @@ const ytTracker = createYouTubeChatTracker({
 
 async function autoAttachLiveChatOnBoot() {
     try {
-        // Give initPersistedRecap() time to hydrate saved broadcast/recap state first
         await new Promise((r) => setTimeout(r, 2500));
-        if (!process.env.YOUTUBE_REFRESH_TOKEN) {
-            console.log('[YT Auto-Attach] Skipped on boot (no OAuth refresh token configured).');
-            return;
-        }
         const found = await ytTracker.findActiveOrUpcomingBroadcast();
         if (!found || !found.activeLiveChatId) {
             console.log('[YT Auto-Attach] No active or upcoming broadcast on boot.');
@@ -368,7 +363,6 @@ app.get('/current-city', (req, res) => {
     res.json({ lat: currentLat, lon: currentLon });
 });
 
-// Current Items API Endpoint for Widget Sync on Load
 app.get('/api/current-items', async (req, res) => {
     try {
         if (cachedShopState && (cachedShopState.shopEntries.length > 0 || cachedShopState.items.length > 0 || cachedShopState.status === 'SHOPPING')) {
@@ -1007,8 +1001,6 @@ Rules:
             }
 
             await copyDropboxLogo(theme.logoFilename);
-
-            // BROADCAST SOCKET UPDATE TO LIVE OVERLAYS
             io.emit('items_update', itemsPayload);
 
             return res.json({
@@ -1016,8 +1008,7 @@ Rules:
                 type: 'OFFER_CARD',
                 data: { appName, merchant: merchant || "DELIVERY OFFER", pay: `$${pay}`, miles, rank: aiRank, reason, friction, orderStatus, items: parsedItems, totalCalories, totalProtein, estimatedPrice: `$${estimatedPrice}`, newGrandTotal: `$${newGrandTotal}`, newTotalMiles }
             });
-        } 
-        else {
+        } else {
             let existingItemsObj = await getCurrentItemsFromDropbox();
             let existingEntries = normalizeShopEntries(
                 Array.isArray(existingItemsObj.shopEntries) && existingItemsObj.shopEntries.length > 0
@@ -1040,7 +1031,6 @@ Rules:
                 }
             });
 
-            // Accumulate calories, protein, and estimated price if adding items
             let cumulativeCalories = (existingItemsObj.totalCalories || 0) + totalCalories;
             let cumulativeProtein = (existingItemsObj.totalProtein || 0) + totalProtein;
             let cumulativePrice = (parseFloat(existingItemsObj.estimatedPrice || 0) + parseFloat(estimatedPrice)).toFixed(2);
@@ -1060,8 +1050,6 @@ Rules:
 
             cachedShopState = itemsPayload;
             await uploadToDropbox('current_items.json', JSON.stringify(itemsPayload, null, 2));
-
-            // BROADCAST SOCKET UPDATE TO LIVE OVERLAYS
             io.emit('items_update', itemsPayload);
 
             return res.json({
@@ -1070,7 +1058,6 @@ Rules:
                 data: { orderStatus: itemsPayload.status, items: mergedItems, totalCalories: cumulativeCalories, totalProtein: cumulativeProtein, estimatedPrice: `$${cumulativePrice}` }
             });
         }
-
     } catch (err) {
         console.error('AI Offer Parsing Error Detail:', err.message || err);
         res.status(500).json({ error: 'Failed to parse offer card screenshot', details: err.message });
@@ -1151,7 +1138,6 @@ app.post('/remove-offer', async (req, res) => {
                 newTotalMiles
             }
         });
-
     } catch (err) {
         console.error('Remove Offer Error:', err.message || err);
         res.status(500).json({ error: 'Failed to remove last offer', details: err.message });
@@ -1182,13 +1168,7 @@ app.post('/add-tip', async (req, res) => {
         cachedShiftStats = { ...getDefaultStats(), ...currentStats };
         syncToteboardStateFromStats(cachedShiftStats);
 
-        const filesToUpload = [
-            { name: 'shift_stats.json', content: JSON.stringify(currentStats, null, 2) }
-        ];
-
-        for (const file of filesToUpload) {
-            await uploadToDropbox(file.name, file.content);
-        }
+        await uploadToDropbox('shift_stats.json', JSON.stringify(currentStats, null, 2));
 
         res.json({
             status: 'success',
@@ -1198,7 +1178,6 @@ app.post('/add-tip', async (req, res) => {
                 grand_total: `$${updatedGrandTotal}`
             }
         });
-
     } catch (err) {
         console.error('Add Tip Error:', err.message || err);
         res.status(500).json({ error: 'Failed to record tip' });
@@ -1208,8 +1187,6 @@ app.post('/add-tip', async (req, res) => {
 // =========================================================================
 // PAPA GIGS TOTE BOARD, SHORTCUT TIPS & YOUTUBE CHAT RECAP ENDPOINTS
 // =========================================================================
-
-// iOS Shortcut endpoint for Cash App / Venmo / Zelle / PayPal tips + optional donor name
 app.post('/api/donations/shortcut', async (req, res) => {
     try {
         const { amount, donor } = req.body || {};
@@ -1225,10 +1202,7 @@ app.post('/api/donations/shortcut', async (req, res) => {
             donor: donor || 'Supporter'
         });
 
-        res.json({
-            status: 'success',
-            data: updatedPayload
-        });
+        res.json({ status: 'success', data: updatedPayload });
     } catch (err) {
         console.error('Shortcut tip error:', err.message || err);
         res.status(500).json({ error: 'Failed to record shortcut tip' });
@@ -1358,7 +1332,6 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
             return res.json({ status: 'success', data: currentStats, toteboard: payload });
         }
 
-        // Default: direct tip / donation
         currentStats.grand_total = (parseFloat(currentStats.grand_total || 0) + addAmount).toFixed(2);
         cachedShiftStats = currentStats;
         syncToteboardStateFromStats(cachedShiftStats);
@@ -1368,11 +1341,7 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
             donor: donor || 'Supporter'
         });
 
-        res.json({
-            status: 'success',
-            data: cachedShiftStats,
-            toteboard: payload
-        });
+        res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
     } catch (err) {
         console.error('Tote board add donation error:', err.message || err);
         res.status(500).json({ error: 'Failed to add donation' });
@@ -1392,7 +1361,6 @@ app.post('/api/toteboard/reset', async (req, res) => {
     }
 });
 
-// Start tracking YouTube Live Chat by videoId or liveChatId
 app.post('/api/youtube/chat/start', async (req, res) => {
     try {
         let { liveChatId, videoId, resetPrevious } = req.body || {};
@@ -1412,7 +1380,6 @@ app.post('/api/youtube/chat/start', async (req, res) => {
     }
 });
 
-// Auto-detect active or scheduled upcoming broadcast and start tracking (OAuth)
 app.post('/api/youtube/chat/auto-start', async (req, res) => {
     try {
         const { resetPrevious } = req.body || {};
@@ -1440,7 +1407,6 @@ app.post('/api/youtube/chat/auto-start', async (req, res) => {
     }
 });
 
-// API-key-only auto-detect for active public live streams (no OAuth refresh token required)
 app.post('/api/youtube/chat/auto-start-key', async (req, res) => {
     try {
         const apiKey = process.env.YOUTUBE_API_KEY;
@@ -1498,7 +1464,6 @@ app.post('/api/youtube/chat/stop', (req, res) => {
     res.json({ ok: true, running: false });
 });
 
-// End-of-stream recap data (top chatters, greeters, toy players, supers, tips, gifted members, jewels)
 app.get('/api/recap', (req, res) => {
     const topN = Math.max(1, Math.min(20, parseInt(req.query.top || '5', 10) || 5));
     res.json(ytTracker.getRecapData(topN));
