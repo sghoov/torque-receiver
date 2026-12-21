@@ -56,6 +56,7 @@ function createYouTubeChatTracker({
   const giftComboByMessageId = new Map();
   const countedGiftDrops = new Set();
   const processedMessageIds = new Set();
+  const recentPaidFingerprints = new Map(); // fingerprint -> timestamp ms
   const viewerStats = new Map();
 
   const supporterTotals = {
@@ -77,6 +78,22 @@ function createYouTubeChatTracker({
     return false;
   }
 
+  function isDuplicatePaidFingerprint(key, windowMs = 120_000) {
+    if (!key) return false;
+    const now = Date.now();
+    for (const [k, ts] of recentPaidFingerprints.entries()) {
+      if (now - ts > windowMs * 5) {
+        recentPaidFingerprints.delete(k);
+      }
+    }
+    const prev = recentPaidFingerprints.get(key);
+    if (prev && now - prev < windowMs) {
+      return true;
+    }
+    recentPaidFingerprints.set(key, now);
+    return false;
+  }
+
   function exportRecapSnapshot() {
     return {
       savedAt: new Date().toISOString(),
@@ -84,6 +101,7 @@ function createYouTubeChatTracker({
       firstChatter,
       lastChatter,
       countedGiftDrops: Array.from(countedGiftDrops).slice(-1000),
+      processedMessageIds: Array.from(processedMessageIds).slice(-2000),
       viewerStats: Array.from(viewerStats.entries()),
       supporterTotals: {
         superchats: Array.from(supporterTotals.superchats.entries()),
@@ -107,6 +125,13 @@ function createYouTubeChatTracker({
     if (Array.isArray(snapshot.countedGiftDrops)) {
       for (const dropId of snapshot.countedGiftDrops) {
         if (dropId) countedGiftDrops.add(String(dropId));
+      }
+    }
+
+    processedMessageIds.clear();
+    if (Array.isArray(snapshot.processedMessageIds)) {
+      for (const msgId of snapshot.processedMessageIds) {
+        if (msgId) processedMessageIds.add(String(msgId));
       }
     }
 
@@ -319,6 +344,7 @@ function createYouTubeChatTracker({
     giftComboByMessageId.clear();
     countedGiftDrops.clear();
     processedMessageIds.clear();
+    recentPaidFingerprints.clear();
     viewerStats.clear();
     supporterTotals.superchats.clear();
     supporterTotals.tips.clear();
@@ -404,7 +430,6 @@ function createYouTubeChatTracker({
     const snippet = msg.snippet;
     const type = snippet.type;
 
-    // giftEvent supports progressive combo deltas on the same messageId; all other events deduplicate strictly
     if (type !== 'giftEvent' && rememberMessageId(messageId)) {
       return false;
     }
@@ -436,25 +461,14 @@ function createYouTubeChatTracker({
       } else if (GREETING_REGEX.test(text) || /@\w+/.test(text)) {
         viewer.greetings += 1;
       }
-    } else if (type === 'superChatEvent') {
-      const details = snippet.superChatDetails || {};
+    } else if (type === 'superChatEvent' || type === 'superStickerEvent') {
+      const details = snippet.superChatDetails || snippet.superStickerDetails || {};
       const amountMicros = Number(details.amountMicros || 0);
       const dollars = amountMicros > 0 ? Number((amountMicros / 1000000).toFixed(2)) : 0;
+      const fp = `${type}:${channelId}:${amountMicros}:${snippet.publishedAt || ''}`;
 
-      if (dollars > 0) {
-        state.superchats = Number((Number(state.superchats || 0) + dollars).toFixed(2));
-        addSupporterTotal(supporterTotals.superchats, displayName, dollars, false);
-
-        const viewer = getOrCreateViewer(channelId, displayName, isModerator);
-        viewer.superchatsAmount = Number((viewer.superchatsAmount + dollars).toFixed(2));
-        changed = true;
-      }
-    } else if (type === 'superStickerEvent') {
-      const details = snippet.superStickerDetails || {};
-      const amountMicros = Number(details.amountMicros || 0);
-      const dollars = amountMicros > 0 ? Number((amountMicros / 1000000).toFixed(2)) : 0;
-
-      if (dollars > 0) {
+      if (dollars > 0 && !isDuplicatePaidFingerprint(fp)) {
+        console.log('[YT Paid Event]', type, messageId, displayName, `$${dollars}`, snippet.publishedAt || '');
         state.superchats = Number((Number(state.superchats || 0) + dollars).toFixed(2));
         addSupporterTotal(supporterTotals.superchats, displayName, dollars, false);
 
@@ -463,12 +477,14 @@ function createYouTubeChatTracker({
         changed = true;
       }
     } else if (type === 'newSponsorEvent' || type === 'memberMilestoneChatEvent') {
-      console.log('[YT Membership Event]', type, JSON.stringify(snippet));
-      state.members = Math.round(Number(state.members || 0) + 1);
-      getOrCreateViewer(channelId, displayName, isModerator);
-      changed = true;
+      const fp = `${type}:${channelId}:${snippet.publishedAt || ''}`;
+      if (!isDuplicatePaidFingerprint(fp)) {
+        console.log('[YT Membership Event]', type, messageId, displayName, snippet.publishedAt || '');
+        state.members = Math.round(Number(state.members || 0) + 1);
+        getOrCreateViewer(channelId, displayName, isModerator);
+        changed = true;
+      }
     } else if (type === 'membershipGiftingEvent') {
-      console.log('[YT Membership Event]', type, JSON.stringify(snippet));
       const details = snippet.membershipGiftingDetails || {};
       const rawCount =
         details.giftMembershipsCount ??
@@ -476,25 +492,34 @@ function createYouTubeChatTracker({
         details.count ??
         1;
       const count = Math.max(1, parseInt(rawCount, 10) || 1);
+      const fp = `${type}:${channelId}:${count}:${snippet.publishedAt || ''}`;
 
-      if (messageId) {
-        countedGiftDrops.add(String(messageId));
+      if (!isDuplicatePaidFingerprint(fp)) {
+        console.log('[YT Membership Event]', type, messageId, displayName, `count=${count}`, snippet.publishedAt || '');
+        if (messageId) {
+          countedGiftDrops.add(String(messageId));
+        }
+
+        state.members = Math.round(Number(state.members || 0) + count);
+        addSupporterTotal(supporterTotals.gifted, displayName, count, true);
+
+        const viewer = getOrCreateViewer(channelId, displayName, isModerator);
+        viewer.giftedMembers += count;
+        changed = true;
       }
-
-      state.members = Math.round(Number(state.members || 0) + count);
-      addSupporterTotal(supporterTotals.gifted, displayName, count, true);
-
-      const viewer = getOrCreateViewer(channelId, displayName, isModerator);
-      viewer.giftedMembers += count;
-      changed = true;
     } else if (type === 'giftMembershipReceivedEvent') {
-      console.log('[YT Membership Event]', type, JSON.stringify(snippet));
       const details = snippet.giftMembershipReceivedDetails || {};
       const parentGiftId = details.associatedMembershipGiftingMessageId
         ? String(details.associatedMembershipGiftingMessageId)
         : '';
 
-      if (!parentGiftId || !countedGiftDrops.has(parentGiftId)) {
+      if (parentGiftId && countedGiftDrops.has(parentGiftId)) {
+        return false;
+      }
+
+      const fp = `${type}:${channelId}:${parentGiftId || snippet.publishedAt || ''}`;
+      if (!isDuplicatePaidFingerprint(fp, 30_000)) {
+        console.log('[YT Membership Event]', type, messageId, displayName, `parent=${parentGiftId}`);
         state.members = Math.round(Number(state.members || 0) + 1);
         getOrCreateViewer(channelId, displayName, isModerator);
         changed = true;
