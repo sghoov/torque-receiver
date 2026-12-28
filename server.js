@@ -287,6 +287,59 @@ let toteboardState = {
     jewels: 0
 };
 
+function buildCanonicalToteboardResponse(stats, trackerPayload) {
+    const safeStats = { ...getDefaultStats(), ...(stats || {}) };
+    const tracker = trackerPayload || {};
+
+    const appsBreakdown = {
+        "DoorDash": 0,
+        "Uber Eats": 0,
+        "Instacart": 0,
+        "Amazon Flex": 0,
+        "Shipt": 0,
+        "Roadie": 0
+    };
+
+    if (Array.isArray(safeStats.offer_history)) {
+        safeStats.offer_history.forEach(offer => {
+            const name = offer.appName || 'Other';
+            const pay = parseFloat(offer.pay || 0) || 0;
+            appsBreakdown[name] = (appsBreakdown[name] || 0) + pay;
+        });
+    }
+
+    const giftedList = tracker.leaderboards && Array.isArray(tracker.leaderboards.gifted)
+        ? tracker.leaderboards.gifted
+        : null;
+    const giftedSum = giftedList
+        ? giftedList.reduce((sum, row) => sum + (parseInt(row && row.total, 10) || 0), 0)
+        : null;
+
+    const shortcutDonations = Number((tracker.shortcut_donations ?? safeStats.shortcut_donations ?? 0) || 0);
+    const superchats = Number((tracker.superchats ?? safeStats.superchats ?? 0) || 0);
+    const jewels = parseInt(tracker.jewels ?? safeStats.jewels ?? 0, 10) || 0;
+    const members = giftedSum !== null
+        ? giftedSum
+        : (parseInt(tracker.members ?? safeStats.members ?? 0, 10) || 0);
+
+    return {
+        gross_earnings: parseFloat(safeStats.grand_total || 0) || 0,
+        miles: parseFloat(safeStats.total_miles || 0) || 0,
+        app_tips: parseFloat(safeStats.app_tips || 0) || 0,
+        other_donations: Number(shortcutDonations.toFixed(2)),
+        shortcut_donations: Number(shortcutDonations.toFixed(2)),
+        superchats: Number(superchats.toFixed(2)),
+        jewels,
+        members,
+        subs: parseInt(safeStats.subs || 0, 10) || 0,
+        shift_start_subs: safeStats.shift_start_subs,
+        leaderboards: tracker.leaderboards || { superchats: [], tips: [], gifted: [], jewels: [] },
+        apps_breakdown: appsBreakdown,
+        offer_history: safeStats.offer_history || [],
+        last_updated: safeStats.lastUpdated || new Date().toISOString()
+    };
+}
+
 function syncToteboardStateFromStats(stats) {
     const tipsVal = parseFloat(stats.other_donations ?? stats.shortcut_donations ?? 0) || 0;
     const scVal = parseFloat(stats.superchats ?? 0) || 0;
@@ -1211,52 +1264,53 @@ app.post('/api/donations/shortcut', async (req, res) => {
 
 app.get('/api/toteboard', async (req, res) => {
     try {
-        let stats = await getShiftStatsFromDropbox();
+        const stats = await getShiftStatsFromDropbox();
         cachedShiftStats = { ...getDefaultStats(), ...stats };
         syncToteboardStateFromStats(cachedShiftStats);
 
         const trackerPayload = ytTracker.buildToteboardPayload();
-
-        let appsBreakdown = {
-            "DoorDash": 0,
-            "Uber Eats": 0,
-            "Instacart": 0,
-            "Amazon Flex": 0,
-            "Shipt": 0,
-            "Roadie": 0
-        };
-
-        if (Array.isArray(stats.offer_history)) {
-            stats.offer_history.forEach(offer => {
-                const name = offer.appName || 'Other';
-                const pay = parseFloat(offer.pay || 0);
-                if (appsBreakdown.hasOwnProperty(name)) {
-                    appsBreakdown[name] += pay;
-                } else {
-                    appsBreakdown[name] = pay;
-                }
-            });
-        }
-
-        res.json({
-            gross_earnings: parseFloat(stats.grand_total || 0),
-            miles: parseFloat(stats.total_miles || 0),
-            app_tips: parseFloat(stats.app_tips || 0),
-            other_donations: trackerPayload.shortcut_donations,
-            shortcut_donations: trackerPayload.shortcut_donations,
-            superchats: trackerPayload.superchats,
-            jewels: trackerPayload.jewels,
-            members: trackerPayload.members,
-            subs: parseInt(stats.subs || 0),
-            shift_start_subs: stats.shift_start_subs,
-            leaderboards: trackerPayload.leaderboards,
-            apps_breakdown: appsBreakdown,
-            offer_history: stats.offer_history || [],
-            last_updated: stats.lastUpdated || new Date().toISOString()
-        });
+        res.json(buildCanonicalToteboardResponse(cachedShiftStats, trackerPayload));
     } catch (err) {
         console.error('Tote board stats fetch error:', err.message || err);
         res.status(500).json({ error: 'Failed to fetch tote board metrics' });
+    }
+});
+
+app.post('/api/toteboard/adjust', async (req, res) => {
+    try {
+        if (SHOP_CONTROL_KEY) {
+            const providedKey = req.query.key || req.headers['x-shop-key'] || (req.body && req.body.key);
+            if (providedKey !== SHOP_CONTROL_KEY) {
+                return res.status(401).json({ ok: false, error: 'Unauthorized' });
+            }
+        }
+        const { type, delta, donor = 'Adjustment' } = req.body || {};
+        const numDelta = Number(delta);
+        if (!Number.isFinite(numDelta) || numDelta === 0) {
+            return res.status(400).json({ error: 'Invalid delta' });
+        }
+
+        const currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
+        if (type === 'superchat') {
+            toteboardState.superchats = Math.max(0, Number(((toteboardState.superchats || 0) + numDelta).toFixed(2)));
+        } else if (type === 'donation' || type === 'shortcut_donation') {
+            toteboardState.shortcut_donations = Math.max(0, Number(((toteboardState.shortcut_donations || 0) + numDelta).toFixed(2)));
+        } else if (type === 'member' || type === 'membership') {
+            toteboardState.members = Math.max(0, Math.round((toteboardState.members || 0) + numDelta));
+        } else if (type === 'jewel') {
+            toteboardState.jewels = Math.max(0, Math.round((toteboardState.jewels || 0) + numDelta));
+        } else {
+            return res.status(400).json({ error: 'Unsupported adjustment type' });
+        }
+
+        await saveToteboardStateToDropbox(toteboardState);
+        const trackerPayload = ytTracker.buildToteboardPayload();
+        const canonical = buildCanonicalToteboardResponse(currentStats, trackerPayload);
+        io.emit('toteboard_update', canonical);
+        res.json({ status: 'success', toteboard: canonical, donor });
+    } catch (err) {
+        console.error('Tote board adjust error:', err.message || err);
+        res.status(500).json({ error: 'Failed to adjust toteboard' });
     }
 });
 
