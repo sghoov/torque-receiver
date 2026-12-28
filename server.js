@@ -2,7 +2,7 @@ const express = require('express');
 const app = express();
 const http = require('http').createServer(app);
 const io = require('socket.io')(http, {
-    cors: { 
+    cors: {
         origin: "*",
         methods: ["GET", "POST"]
     }
@@ -39,6 +39,7 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 const RECAP_DROPBOX_PATH = '/recap_state.json';
 const SHOP_CONTROL_KEY = process.env.SHOP_CONTROL_KEY || '';
 const YOUTUBE_CHANNEL_ID = process.env.YOUTUBE_CHANNEL_ID || 'UCVj0qbUz2NhcZrZ5VmnbiyQ';
+const GEMINI_MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 
 // APP BRAND THEME MAP
 const APP_THEMES = {
@@ -50,11 +51,76 @@ const APP_THEMES = {
     "Roadie": { color: "#C02823", logoFilename: "roadie logo.png" }
 };
 
+function normalizeAppName(rawName, fallback = 'DoorDash') {
+    const cleaned = String(rawName || '').trim().toLowerCase();
+    if (!cleaned) return fallback;
+    if (cleaned === 'unknown' || cleaned === 'none' || cleaned === 'n/a') return 'UNKNOWN';
+    if (cleaned.includes('doordash') || cleaned === 'dd') return 'DoorDash';
+    if (cleaned.includes('uber') || cleaned === 'ue') return 'Uber Eats';
+    if (cleaned.includes('instacart') || cleaned === 'ic') return 'Instacart';
+    if (cleaned.includes('flex') || cleaned.includes('amazon')) return 'Amazon Flex';
+    if (cleaned.includes('shipt')) return 'Shipt';
+    if (cleaned.includes('roadie')) return 'Roadie';
+    return fallback;
+}
+
+function getSeasonalContext(date = new Date()) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/Los_Angeles',
+        month: 'numeric',
+        day: 'numeric'
+    }).formatToParts(date);
+
+    const month = Number(parts.find((p) => p.type === 'month')?.value || 1);
+    const day = Number(parts.find((p) => p.type === 'day')?.value || 1);
+
+    if (month === 12 && day >= 26) {
+        return {
+            season: 'New Year Countdown',
+            guidance: "Focus strictly on New Year's Eve/Day, ball drops, midnight resolutions, hangovers, champagne, and fresh-start energy. Do NOT use Christmas, Santa, sleighs, stockings, or coal."
+        };
+    }
+    if (month === 1 && day <= 7) {
+        return {
+            season: 'New Year / Fresh Start',
+            guidance: 'Focus on New Year resolutions, gym/diet resets, and fresh-start humor. Do NOT use Christmas references.'
+        };
+    }
+    if (month === 2 && day <= 15) {
+        return {
+            season: "Valentine's / Post-Resolution",
+            guidance: 'Lean into romance, heartbreak, takeout dates, and abandoned New Year resolutions.'
+        };
+    }
+    if (month === 10 && day >= 1) {
+        return {
+            season: 'Halloween / Spooky Season',
+            guidance: 'Lean into horror, monsters, jump scares, and trick-or-treat humor.'
+        };
+    }
+    if (month === 11 && day <= 27) {
+        return {
+            season: 'Thanksgiving',
+            guidance: 'Lean into turkey, stuffing, family chaos, and Black Friday/travel humor.'
+        };
+    }
+    if (month === 12 && day <= 25) {
+        return {
+            season: 'Christmas / Winter Holidays',
+            guidance: 'Lean into Christmas, gifts, wrapping paper, and winter holiday humor.'
+        };
+    }
+    return {
+        season: 'Everyday / Standard',
+        guidance: 'Skip holiday clichés and focus on sharp, current-era comedy and gig-work absurdity.'
+    };
+}
+
 // Rate-limit resistant upload helper with exponential backoff retry logic
 async function uploadToDropbox(filename, content, retries = 3, delay = 400) {
     if (!process.env.DROPBOX_REFRESH_TOKEN) return;
     const cleanPath = filename.startsWith('/') ? filename : '/' + filename;
-    
+
     for (let attempt = 1; attempt <= retries; attempt++) {
         try {
             return await dbx.filesUpload({
@@ -81,12 +147,14 @@ async function copyDropboxLogo(sourceLogoFilename) {
     if (!process.env.DROPBOX_REFRESH_TOKEN || !sourceLogoFilename) return;
     try {
         const fileDownload = await dbx.filesDownload({ path: '/logos/' + sourceLogoFilename });
-        
+
         let logoBuffer;
         if (fileDownload.result.fileBinary) {
-            logoBuffer = fileDownload.result.fileBinary;
+            logoBuffer = Buffer.isBuffer(fileDownload.result.fileBinary)
+                ? fileDownload.result.fileBinary
+                : Buffer.from(fileDownload.result.fileBinary);
         } else {
-            logoBuffer = Buffer.from(fileDownload.result.fileBinary);
+            logoBuffer = Buffer.from('');
         }
 
         await dbx.filesUpload({
@@ -94,7 +162,7 @@ async function copyDropboxLogo(sourceLogoFilename) {
             contents: logoBuffer,
             mode: { '.tag': 'overwrite' }
         });
-        
+
         console.log(`[Dropbox Logo Sync] Overwrote /gig logo.png in-place with /logos/${sourceLogoFilename}`);
     } catch (err) {
         console.error(`[Dropbox Logo Copy Error]:`, err.status || err.message);
@@ -123,13 +191,10 @@ async function getShiftStatsFromDropbox() {
     const defaultStats = getDefaultStats();
     try {
         const fileDownload = await dbx.filesDownload({ path: '/shift_stats.json' });
-        
-        let contents;
-        if (fileDownload.result.fileBinary) {
-            contents = Buffer.from(fileDownload.result.fileBinary).toString('utf-8');
-        } else {
-            contents = fileDownload.result.fileBinary;
-        }
+
+        const contents = fileDownload.result.fileBinary
+            ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8')
+            : String(fileDownload.result.fileBinary || '');
 
         const stats = JSON.parse(contents);
         if (!stats.offer_history) stats.offer_history = [];
@@ -197,9 +262,9 @@ function getDefaultItemsPayload() {
 async function getCurrentItemsFromDropbox() {
     try {
         const fileDownload = await dbx.filesDownload({ path: '/current_items.json' });
-        let contents = fileDownload.result.fileBinary 
-            ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8') 
-            : fileDownload.result.fileBinary;
+        const contents = fileDownload.result.fileBinary
+            ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8')
+            : String(fileDownload.result.fileBinary || '');
         const parsed = JSON.parse(contents);
         const normalizedEntries = normalizeShopEntries(
             Array.isArray(parsed.shopEntries) && parsed.shopEntries.length > 0
@@ -222,9 +287,11 @@ async function readDropboxFloat(filePath, defaultValue = 0.0) {
     try {
         const cleanPath = filePath.startsWith('/') ? filePath : '/' + filePath;
         const fileDownload = await dbx.filesDownload({ path: cleanPath });
-        let contents = fileDownload.result.fileBinary ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8') : fileDownload.result.fileBinary;
-        let cleanVal = String(contents).replace(/[^0-9.]/g, '');
-        let parsed = parseFloat(cleanVal);
+        const contents = fileDownload.result.fileBinary
+            ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8')
+            : String(fileDownload.result.fileBinary || '');
+        const cleanVal = String(contents).replace(/[^0-9.]/g, '');
+        const parsed = parseFloat(cleanVal);
         return isNaN(parsed) ? defaultValue : parsed;
     } catch (e) {
         return defaultValue;
@@ -257,10 +324,10 @@ let shortcutStartMiles = null;
 let shortcutMaxRange = null;
 
 let lastKnownAltitudeMeters = null;
-let accumulatedTerrainAdjustmentMiles = 0.0; 
+let accumulatedTerrainAdjustmentMiles = 0.0;
 
 // BASELINE SNAPSHOTS FOR RESETS
-let rangeDistanceBaseline = 0.0; 
+let rangeDistanceBaseline = 0.0;
 let sessionMilesBaseline = 0.0;
 let latestRawDistanceMiles = 0.0;
 
@@ -272,7 +339,7 @@ let savedPreviousTripsMiles = 0.0;
 let lastKnownRawMiles = 0.0;
 
 // STICKY GPS STORAGE
-let currentLat = 37.6017; 
+let currentLat = 37.6017;
 let currentLon = -122.4868;
 
 // IN-MEMORY SHOPPING STATE CACHE (FAST SYNC FOR MOBILE REMOTE & OVERLAY)
@@ -302,7 +369,7 @@ function buildCanonicalToteboardResponse(stats, trackerPayload) {
 
     if (Array.isArray(safeStats.offer_history)) {
         safeStats.offer_history.forEach(offer => {
-            const name = offer.appName || 'Other';
+            const name = normalizeAppName(offer.appName, 'Other');
             const pay = parseFloat(offer.pay || 0) || 0;
             appsBreakdown[name] = (appsBreakdown[name] || 0) + pay;
         });
@@ -322,10 +389,18 @@ function buildCanonicalToteboardResponse(stats, trackerPayload) {
         ? giftedSum
         : (parseInt(tracker.members ?? safeStats.members ?? 0, 10) || 0);
 
+    const offersSum = Array.isArray(safeStats.offer_history)
+        ? safeStats.offer_history.reduce((sum, o) => sum + (parseFloat(o && o.pay || 0) || 0), 0)
+        : 0;
+    const appTips = parseFloat(safeStats.app_tips || 0) || 0;
+    const computedGross = offersSum + appTips + shortcutDonations + superchats;
+    const rawGrandTotal = parseFloat(safeStats.grand_total || 0) || 0;
+    const grossEarnings = computedGross > 0 ? Number(computedGross.toFixed(2)) : Number(rawGrandTotal.toFixed(2));
+
     return {
-        gross_earnings: parseFloat(safeStats.grand_total || 0) || 0,
+        gross_earnings: grossEarnings,
         miles: parseFloat(safeStats.total_miles || 0) || 0,
-        app_tips: parseFloat(safeStats.app_tips || 0) || 0,
+        app_tips: Number(appTips.toFixed(2)),
         other_donations: Number(shortcutDonations.toFixed(2)),
         shortcut_donations: Number(shortcutDonations.toFixed(2)),
         superchats: Number(superchats.toFixed(2)),
@@ -421,7 +496,7 @@ app.get('/api/current-items', async (req, res) => {
         if (cachedShopState && (cachedShopState.shopEntries.length > 0 || cachedShopState.items.length > 0 || cachedShopState.status === 'SHOPPING')) {
             return res.json(cachedShopState);
         }
-        let itemsObj = await getCurrentItemsFromDropbox();
+        const itemsObj = await getCurrentItemsFromDropbox();
         cachedShopState = { ...getDefaultItemsPayload(), ...itemsObj };
         res.json(cachedShopState);
     } catch (err) {
@@ -485,7 +560,7 @@ app.post('/api/shop/action', async (req, res) => {
         if (action === 'start_shop') {
             current.status = 'SHOPPING';
             if (merchant) current.merchant = String(merchant).toUpperCase();
-            if (appName) current.appName = String(appName);
+            if (appName) current.appName = normalizeAppName(appName, current.appName || '');
             current.shopStartedAt = Date.now();
             current.shopBonusSeconds = 0;
         } else if (action === 'check') {
@@ -573,7 +648,7 @@ app.post('/api/shop/action', async (req, res) => {
 
 // Helper function to perform a full shift wipe
 async function executeShiftReset() {
-    let freshStats = { 
+    const freshStats = {
         ...getDefaultStats(),
         lastUpdated: new Date().toISOString()
     };
@@ -667,8 +742,8 @@ app.get('/update-range', (req, res) => {
             return res.send('Success: Range bar reset to 70mi!');
         }
 
-        let parsedStart = parseFloat(req.query.startMiles);
-        let parsedRange = parseFloat(req.query.maxRange);
+        const parsedStart = parseFloat(req.query.startMiles);
+        const parsedRange = parseFloat(req.query.maxRange);
         if (!isNaN(parsedStart)) shortcutStartMiles = parsedStart;
         if (!isNaN(parsedRange)) shortcutMaxRange = parsedRange;
 
@@ -689,13 +764,13 @@ app.get('/update-range', (req, res) => {
 app.get('/live', async (req, res) => {
     try {
         const getParam = (key) => {
-            let val = req.query[key] || req.query[key.toUpperCase()] || req.query[key.toLowerCase()];
-            if (Array.isArray(val)) val = val[0];
-            if (val === undefined || val === null || val === "" || isNaN(parseFloat(val))) return null;
-            return parseFloat(val);
+            const val = req.query[key] || req.query[key.toUpperCase()] || req.query[key.toLowerCase()];
+            const first = Array.isArray(val) ? val[0] : val;
+            if (first === undefined || first === null || first === "" || isNaN(parseFloat(first))) return null;
+            return parseFloat(first);
         };
 
-        let rawSpeedKmh = getParam('kff1001') || 0;
+        const rawSpeedKmh = getParam('kff1001') || 0;
         let speedMph = rawSpeedKmh * 0.621371;
         if (isNaN(speedMph) || speedMph < 0.8 || speedMph > 110) speedMph = 0;
 
@@ -704,28 +779,26 @@ app.get('/live', async (req, res) => {
             console.log(`[Shift Timer] Started shift timer at ${new Date(shiftStartTime).toLocaleTimeString()}`);
         }
 
-        let shiftDurationSeconds = shiftStartTime ? Math.floor((Date.now() - shiftStartTime) / 1000) : 0;
+        const shiftDurationSeconds = shiftStartTime ? Math.floor((Date.now() - shiftStartTime) / 1000) : 0;
 
-        let incomingDistanceKm = getParam('kff1204');
+        const incomingDistanceKm = getParam('kff1204');
         let rawTripDistanceMiles = lastKnownRawMiles;
 
         if (incomingDistanceKm !== null) {
-            let parsedMiles = incomingDistanceKm * 0.621371;
-            
+            const parsedMiles = incomingDistanceKm * 0.621371;
+
             if (!isNaN(parsedMiles) && parsedMiles >= 0) {
                 if (lastKnownRawMiles > 0 && parsedMiles > (lastKnownRawMiles + 5.0)) {
                     console.warn(`[Glitch Blocked] Ignored sudden jump from ${lastKnownRawMiles.toFixed(1)} to ${parsedMiles.toFixed(1)} mi`);
                     rawTripDistanceMiles = lastKnownRawMiles;
-                } 
-                else if (lastKnownRawMiles > 1.0 && parsedMiles < 0.5) {
+                } else if (lastKnownRawMiles > 1.0 && parsedMiles < 0.5) {
                     savedPreviousTripsMiles += Math.max(0, lastKnownRawMiles - sessionMilesBaseline);
                     sessionMilesBaseline = parsedMiles;
                     rangeDistanceBaseline = parsedMiles;
                     rawTripDistanceMiles = parsedMiles;
                     lastKnownRawMiles = parsedMiles;
                     console.log(`[Torque Auto-Reset] Valid reset confirmed at ${parsedMiles.toFixed(2)} mi.`);
-                } 
-                else if (parsedMiles >= lastKnownRawMiles) {
+                } else if (parsedMiles >= lastKnownRawMiles) {
                     rawTripDistanceMiles = parsedMiles;
                     lastKnownRawMiles = parsedMiles;
                 }
@@ -734,75 +807,75 @@ app.get('/live', async (req, res) => {
 
         latestRawDistanceMiles = rawTripDistanceMiles;
 
-        let currentUnweightedMiles = Math.max(0, rawTripDistanceMiles - sessionMilesBaseline);
-        let trueSessionMiles = savedPreviousTripsMiles + currentUnweightedMiles;
-        if (isNaN(trueSessionMiles)) trueSessionMiles = 0.0;
+        const currentUnweightedMiles = Math.max(0, rawTripDistanceMiles - sessionMilesBaseline);
+        const trueSessionMiles = Number.isNaN(savedPreviousTripsMiles + currentUnweightedMiles)
+            ? 0.0
+            : (savedPreviousTripsMiles + currentUnweightedMiles);
 
-        let milesOnCurrentCharge = Math.max(0, rawTripDistanceMiles - rangeDistanceBaseline);
-        let taxSaved = trueSessionMiles * MILEAGE_RATE;
+        const milesOnCurrentCharge = Math.max(0, rawTripDistanceMiles - rangeDistanceBaseline);
+        const taxSaved = trueSessionMiles * MILEAGE_RATE;
 
-        let hwyPercent = getParam('kff1297') || 0;
+        const hwyPercent = getParam('kff1297') || 0;
 
         let speedPenalty = 0.0;
         if (speedMph > 53) {
-            speedPenalty = Math.min(0.18, ((speedMph - 53) / 17) * 0.18); 
+            speedPenalty = Math.min(0.18, ((speedMph - 53) / 17) * 0.18);
         }
-        let hwyPenalty = (hwyPercent / 100) * 0.10; 
-        let styleMultiplier = 1.0 + speedPenalty + hwyPenalty;
+        const hwyPenalty = (hwyPercent / 100) * 0.10;
+        const styleMultiplier = 1.0 + speedPenalty + hwyPenalty;
 
-        let baseWeightedMiles = milesOnCurrentCharge * styleMultiplier;
+        const baseWeightedMiles = milesOnCurrentCharge * styleMultiplier;
 
-        let rawAltitudeMeters = getParam('kff1010');
-        
+        const rawAltitudeMeters = getParam('kff1010');
+
         if (speedMph > 2 && rawAltitudeMeters !== null) {
             if (lastKnownAltitudeMeters !== null && !isNaN(lastKnownAltitudeMeters)) {
-                let deltaMeters = rawAltitudeMeters - lastKnownAltitudeMeters;
-                let deltaFeet = deltaMeters * 3.28084;
-                
-                if (deltaFeet > 3.0 && deltaFeet < 120.0) { 
-                    let climbWeight = deltaFeet * 0.005; 
-                    accumulatedTerrainAdjustmentMiles += climbWeight;
+                const deltaMeters = rawAltitudeMeters - lastKnownAltitudeMeters;
+                const deltaFeet = deltaMeters * 3.28084;
+
+                if (deltaFeet > 3.0 && deltaFeet < 120.0) {
+                    accumulatedTerrainAdjustmentMiles += deltaFeet * 0.005;
                 }
             }
             lastKnownAltitudeMeters = rawAltitudeMeters;
         }
 
         let adjustedTripDistanceMiles = baseWeightedMiles + Math.max(0, accumulatedTerrainAdjustmentMiles);
-        if (isNaN(adjustedTripDistanceMiles) || adjustedTripDistanceMiles < 0) adjustedTripDistanceMiles = 0; 
+        if (isNaN(adjustedTripDistanceMiles) || adjustedTripDistanceMiles < 0) adjustedTripDistanceMiles = 0;
 
-        let rawAmbientCelsius = getParam('k46');
+        const rawAmbientCelsius = getParam('k46');
         let tempFahrenheit = "--°F";
         if (rawAmbientCelsius !== null) {
-            tempFahrenheit = (Math.round((rawAmbientCelsius * 9/5) + 32) + 1) + "°F";
+            tempFahrenheit = (Math.round((rawAmbientCelsius * 9 / 5) + 32) + 1) + "°F";
         }
 
         let elevationDisplay = "-- ft";
         if (rawAltitudeMeters !== null) {
-            let trueFeet = (rawAltitudeMeters * 3.28084) + 104; 
+            const trueFeet = (rawAltitudeMeters * 3.28084) + 104;
             elevationDisplay = Math.round(trueFeet) + " ft";
         }
 
-        let rawBearing = getParam('kff123b');
+        const rawBearing = getParam('kff123b');
         let compassHeading = "--";
         if (rawBearing !== null) {
             const directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-            let index = Math.round(((rawBearing % 360) / 45)) % 8;
+            const index = Math.round(((rawBearing % 360) / 45)) % 8;
             compassHeading = directions[index];
         }
 
-        let latIn = getParam('kff1006');
+        const latIn = getParam('kff1006');
         if (latIn !== null && latIn !== 0) currentLat = latIn;
 
-        let lonIn = getParam('kff1005');
+        const lonIn = getParam('kff1005');
         if (lonIn !== null && lonIn !== 0) currentLon = lonIn;
 
         const telemetryData = {
-            distance: adjustedTripDistanceMiles.toFixed(1) + " mi", 
+            distance: adjustedTripDistanceMiles.toFixed(1) + " mi",
             speed: Math.round(speedMph) + " mph",
-            elevation: elevationDisplay, 
+            elevation: elevationDisplay,
             temperature: tempFahrenheit,
             compass: compassHeading,
-            lat: currentLat, 
+            lat: currentLat,
             lon: currentLon,
             tripMilesRaw: adjustedTripDistanceMiles,
             actualSessionMilesRaw: trueSessionMiles,
@@ -813,7 +886,6 @@ app.get('/live', async (req, res) => {
 
         io.emit('telemetry_update', telemetryData);
         res.send('OK!');
-
     } catch (liveError) {
         console.error('Error handling live Torque packet:', liveError.message);
         res.send('OK!');
@@ -821,11 +893,11 @@ app.get('/live', async (req, res) => {
 });
 
 // =========================================================================
-// AI OFFER CARD PARSER (/parse-offer) - WITH TOTAL PROTEIN SUPPORT
+// AI OFFER CARD PARSER (/parse-offer) - SEASONAL + DISAMBIGUATION
 // =========================================================================
 app.post('/parse-offer', async (req, res) => {
     try {
-        const { imageBase64 } = req.body;
+        const { imageBase64, appHint } = req.body;
         if (!imageBase64) {
             return res.status(400).json({ error: 'No image provided' });
         }
@@ -834,16 +906,24 @@ app.post('/parse-offer', async (req, res) => {
             .replace(/^data:image\/\w+;base64,/, '')
             .replace(/\s+/g, '');
 
-        const model = genAI.getGenerativeModel({ model: 'gemini-3.8-flash' });
+        const seasonal = getSeasonalContext();
+        const model = genAI.getGenerativeModel({ model: GEMINI_MODEL_NAME });
 
-        const prompt = `Analyze this gig delivery offer card or order details screenshot from one of these platforms: 
+        const prompt = `Analyze this gig delivery offer card or order details screenshot from one of these platforms:
 DoorDash, Uber Eats, Instacart, Amazon Flex, Shipt, or Roadie.
 
 This screenshot could be EITHER:
 A) An initial offer acceptance card (showing payout price, distance miles, and merchant).
 B) An order items / itemized shopping list screen (showing food/grocery items).
 
-Extract the details and evaluate the offer quality using the ranking rules below.
+### ACTIVE SEASONAL CONTEXT:
+- Current Season: ${seasonal.season}
+- Guidance: ${seasonal.guidance}
+
+### APP CLASSIFICATION RULES (CRITICAL FOR TEXT-ONLY / CROPPED SCREENSHOTS):
+- "Instacart": Shop & Deliver, batch, aisle numbers, replacements/refunds, checkout with card, "X items / Y units", or grocery/retailer cards without block/station wording.
+- "Amazon Flex": Time-windowed blocks (e.g. "2 hr", "3 hr"), station/warehouse pickup, route codes, package counts, QR scan check-ins, or Whole Foods/Amazon Fresh block offers.
+- "UNKNOWN": Use ONLY when the image is an itemized list or partial screen with NO visible app header, logo, or platform-specific UI cues. Do NOT guess "Amazon Flex" for a plain grocery list.
 
 ### ATTITUDE, PERSONA & SLANG INSTRUCTIONS:
 - Channel a fast-paced, wild, frantic, hysterical modern comedian like Robin Williams style delivery with high energy, modern references, and R-rated humor allowed.
@@ -855,27 +935,26 @@ Extract the details and evaluate the offer quality using the ranking rules below
   - Burger King -> "Burger Schwing"
   - Chick-fil-A -> "Sic-Filet"
   - Jack in the Box -> "Jack in the Whack"
-- Use Holiday Season terms when applicable (e.g. Present, Xmas, Gift, Tree, Yule Log, Snowman, Frosty, Jack Frost, Rudolph, Santa, Heat Meister, Winter Warlock, Bumble, Reindeer, Santas Sack, Sleigh, coal, stocking stuffer etc.).
 
 ### MILEAGE & PAY THRESHOLD RULES:
 1. Low Dollar-Per-Mile Floor: ANY offer paying under $1.00 per mile (Payout < Miles, e.g. $6.58 for 7.0 mi) CANNOT be a BANGER or SOLID. It must be ranked "MEH", "DESPERATE", "SCARY", or "SUS!".
 
 ### CRITICAL SHOPPING / GROCERY RULE ($1/ITEM THRESHOLD):
 For Shop & Deliver, Grocery, Instacart, or Shipt orders where an item count is present:
-- In addition to evaluating payout vs miles, you MUST factor in time effort based on item count.
+- Factor in time effort based on item count alongside payout vs miles.
 - A payout rate of at least $1.00 per item (Payout >= Item Count) is required for a large shop to be considered "SOLID" or "BANGER!".
-- If an order has a high item count (e.g., 20+ items) and pays LESS than $1.00 per item (e.g., $15 pay for 45 items), it CANNOT be a "BANGER!" or "SOLID" regardless of low mileage. Rank it as "MEH", "DESPERATE", or "SUS!" depending on severity.
+- If an order has a high item count (e.g., 20+ items) and pays LESS than $1.00 per item, rank it "MEH", "DESPERATE", or "SUS!".
 
 ### GENERAL RANKING RULES:
-1. "BANGER!" - High overall payout MINIMUM PAYOUT OF AT LEAST $17.00 and higher, high pay-per-mile ($2.49+/mile), AND for shops must meet at least ~$1.00/item pay. Exceptional overall value for time/effort.
-2. "SOLID" - Fair payout ($1.50 - $2.00/mile), reasonable distance, and for shops meets ~$1.00/item minimum.
-3. "MEH" - Borderline payout ($1.00 - $1.50/mile), average offer, or a grocery shop that pays under $1.00/item despite decent mileage.
-4. "DESPERATE" - Under $1.00/mile payout, high item count with tiny pay, long distance, or terrible payout for time commitment. (Can also use spooky terms like "SCARY" or "GHOST TOWN").
-5. "SUS!" - Major red flags (e.g., unrealistically high pay for short miles, extreme item count for tiny pay, suspicious store/distance ratio, or multi-stop nightmare).
+1. "BANGER!" - Minimum payout $17.00+, high pay-per-mile ($2.49+/mile), AND for shops ~$1.00/item.
+2. "SOLID" - Fair payout ($1.50 - $2.00/mile), reasonable distance, and for shops ~$1.00/item.
+3. "MEH" - Borderline payout ($1.00 - $1.50/mile) or grocery shop under $1.00/item despite decent mileage.
+4. "DESPERATE" - Under $1.00/mile, high item count for tiny pay, or bad time commitment (can use "SCARY" or "GHOST TOWN").
+5. "SUS!" - Major red flags or multi-stop nightmare.
 
 Extract the details and return ONLY a valid JSON object with no markdown formatting:
 {
-  "app_name": "DoorDash | Uber Eats | Instacart | Amazon Flex | Shipt | Roadie",
+  "app_name": "DoorDash | Uber Eats | Instacart | Amazon Flex | Shipt | Roadie | UNKNOWN",
   "merchant": "Store or Restaurant Name",
   "pay": 0.00,
   "miles": 0.0,
@@ -894,20 +973,21 @@ Extract the details and return ONLY a valid JSON object with no markdown formatt
 }
 
 Rules:
-1. "pay" is the total earnings payout shown on an offer card. If no dollar payout is visible on this screen, set "pay" to 0.00.
-2. "miles" is the distance miles shown on an offer card. If no distance is visible on this screen, set "miles" to 0.0.
-3. "merchant" is the pickup store/restaurant. If unknown, set to "".
+1. "pay" is the total earnings payout shown on an offer card; if none is visible, set 0.00.
+2. "miles" is the distance miles shown on an offer card; if none is visible, set 0.0.
+3. "merchant" is the pickup store/restaurant; if unknown, set "".
 4. "stops" is the number of pickups + dropoffs / order stops.
-5. "is_alcohol" is true if the offer mentions alcohol, wine, beer, restricted item or ID verification required.
-6. "is_shop_and_deliver" is true if it requires red card shopping, grocery picking, shop & deliver or Instacart/Shipt shopping.
-7. "is_shopping" is true if this is an Instacart or Shipt order, OR if it's a grocery/retail/store Shop & Deliver run.
+5. "is_alcohol" is true if alcohol, wine, beer, restricted item, or ID verification is required.
+6. "is_shop_and_deliver" is true if red card shopping, grocery picking, shop & deliver, or Instacart/Shipt shopping is required.
+7. "is_shopping" is true for Instacart/Shipt or grocery/retail/store Shop & Deliver runs.
 8. "item_count" is the total number of items shown if it is a shop & deliver or grocery order.
 9. "items" is an array of strings containing ONLY the primary food menu items or grocery items with quantities.
-10. "total_calories" is the estimated total calorie count for all items combined. Be generous and realistic with restaurant/grocery portion sizes.
-11. "total_protein" is the estimated total protein content in grams (integer) combined for all items. Factor in meats, dairy, eggs, beans, protein bars, and prepared foods realistically.
-12. "estimated_price" is the estimated total retail price for the items as sold on DoorDash or UberEats combined as a float.
-13. "rank" MUST be determined by you using the RANKING RULES, mileage floor, and the $1/item shopping threshold above.
-14. "reason" MUST be a single punchy, funny, witty 5 word max sentence themed for Thanksgiving and Christmas Holidays New Years etc as if written by clever comedian like Robin Williams, can be RATED R with modern references directly explaining why your assigned "rank" fits this payout and item effort.`;
+10. "total_calories" is the estimated total calorie count for all items combined.
+11. "total_protein" is the estimated total protein content in grams (integer) combined for all items.
+12. "estimated_price" is the estimated total retail price as a float.
+13. "rank" MUST follow the ranking rules, mileage floor, and $1/item threshold.
+14. "reason" MUST be a single punchy, funny, witty 5 word max sentence matching the ACTIVE SEASONAL CONTEXT above (never stale past holidays), Robin Williams energy, R-rated allowed.
+15. If no app header/logo/platform cue is visible on a text-only or itemized list, set "app_name" to "UNKNOWN".`;
 
         const imageParts = [{ inlineData: { data: cleanBase64, mimeType: 'image/png' } }];
         const result = await model.generateContent([prompt, ...imageParts]);
@@ -920,7 +1000,12 @@ Rules:
 
         const parsedData = JSON.parse(jsonMatch[0]);
 
-        const appName = parsedData.app_name || 'DoorDash';
+        const hintedApp = appHint ? normalizeAppName(appHint, 'UNKNOWN') : 'UNKNOWN';
+        const detectedApp = normalizeAppName(parsedData.app_name, 'DoorDash');
+        const appName = detectedApp !== 'UNKNOWN'
+            ? detectedApp
+            : (hintedApp !== 'UNKNOWN' ? hintedApp : 'UNKNOWN');
+
         const merchant = (parsedData.merchant || '').toUpperCase();
         const payNum = parseFloat(parsedData.pay || 0);
         const milesNum = parseFloat(parsedData.miles || 0);
@@ -933,44 +1018,45 @@ Rules:
             ? parsedData.items.map(i => String(i).trim()).filter(Boolean)
             : [];
 
-        const totalCalories = parseInt(parsedData.total_calories || 0);
-        const totalProtein = parseInt(parsedData.total_protein || 0);
+        const totalCalories = parseInt(parsedData.total_calories || 0, 10) || 0;
+        const totalProtein = parseInt(parsedData.total_protein || 0, 10) || 0;
         const estimatedPrice = parseFloat(parsedData.estimated_price || 0).toFixed(2);
 
         const isShoppingRun = Boolean(
-            parsedData.is_shopping || 
-            parsedData.is_shop_and_deliver || 
+            parsedData.is_shopping ||
+            parsedData.is_shop_and_deliver ||
             ['Instacart', 'Shipt'].includes(appName)
         );
         const orderStatus = isShoppingRun ? 'SHOPPING' : 'DELIVERING';
 
         if (payNum > 0 || milesNum > 0) {
+            const effectiveApp = appName === 'UNKNOWN' ? 'DoorDash' : appName;
             const friction = {
-                stops: parseInt(parsedData.stops || 1),
+                stops: parseInt(parsedData.stops || 1, 10) || 1,
                 is_alcohol: Boolean(parsedData.is_alcohol),
                 is_shop_and_deliver: Boolean(parsedData.is_shop_and_deliver),
-                item_count: parseInt(parsedData.item_count || 0)
+                item_count: parseInt(parsedData.item_count || 0, 10) || 0
             };
 
             const pay = payNum.toFixed(2);
             const miles = milesNum.toFixed(1);
-            const theme = APP_THEMES[appName] || { color: "#FF3008", logoFilename: "dd logo.png" };
+            const theme = APP_THEMES[effectiveApp] || { color: "#FF3008", logoFilename: "dd logo.png" };
 
-            let currentStats = await getShiftStatsFromDropbox();
+            const currentStats = await getShiftStatsFromDropbox();
 
-            let baseGrandTotal = parseFloat(currentStats.grand_total || 0);
-            let baseTotalMiles = parseFloat(currentStats.total_miles || 0);
+            const baseGrandTotal = parseFloat(currentStats.grand_total || 0);
+            const baseTotalMiles = parseFloat(currentStats.total_miles || 0);
 
-            let existingGrandTotal = await readDropboxFloat('/total.txt', baseGrandTotal);
-            let existingTotalMiles = await readDropboxFloat('/miles.txt', baseTotalMiles);
+            const existingGrandTotal = await readDropboxFloat('/total.txt', baseGrandTotal);
+            const existingTotalMiles = await readDropboxFloat('/miles.txt', baseTotalMiles);
 
-            let newGrandTotal = (existingGrandTotal + payNum).toFixed(2);
-            let newTotalMiles = (existingTotalMiles + milesNum).toFixed(1);
+            const newGrandTotal = (existingGrandTotal + payNum).toFixed(2);
+            const newTotalMiles = (existingTotalMiles + milesNum).toFixed(1);
 
             currentStats.grand_total = newGrandTotal;
             currentStats.total_miles = newTotalMiles;
             currentStats.last_offer = {
-                appName,
+                appName: effectiveApp,
                 merchant: merchant || "DELIVERY OFFER",
                 pay: `$${pay}`,
                 miles,
@@ -992,7 +1078,7 @@ Rules:
 
             const offerRecord = {
                 id: Date.now(),
-                appName,
+                appName: effectiveApp,
                 merchant: merchant || "DELIVERY OFFER",
                 pay: payNum,
                 miles: milesNum,
@@ -1017,7 +1103,7 @@ Rules:
             const itemsPayload = {
                 status: orderStatus,
                 merchant: merchant || "DELIVERY OFFER",
-                appName,
+                appName: effectiveApp,
                 items: parsedItems,
                 shopEntries,
                 shopStartedAt: isShoppingRun ? Date.now() : null,
@@ -1030,10 +1116,10 @@ Rules:
 
             const currentOfferPayload = {
                 pay: `$${pay}`,
-                miles: miles,
+                miles,
                 merchant: merchant || "DELIVERY OFFER",
                 rank: aiRank,
-                reason: reason,
+                reason,
                 timestamp: Date.now()
             };
 
@@ -1053,22 +1139,39 @@ Rules:
                 await uploadToDropbox(file.name, file.content);
             }
 
-            await copyDropboxLogo(theme.logoFilename);
+            if (appName !== 'UNKNOWN') {
+                await copyDropboxLogo(theme.logoFilename);
+            }
             io.emit('items_update', itemsPayload);
 
             return res.json({
                 status: 'success',
                 type: 'OFFER_CARD',
-                data: { appName, merchant: merchant || "DELIVERY OFFER", pay: `$${pay}`, miles, rank: aiRank, reason, friction, orderStatus, items: parsedItems, totalCalories, totalProtein, estimatedPrice: `$${estimatedPrice}`, newGrandTotal: `$${newGrandTotal}`, newTotalMiles }
+                data: {
+                    appName: effectiveApp,
+                    merchant: merchant || "DELIVERY OFFER",
+                    pay: `$${pay}`,
+                    miles,
+                    rank: aiRank,
+                    reason,
+                    friction,
+                    orderStatus,
+                    items: parsedItems,
+                    totalCalories,
+                    totalProtein,
+                    estimatedPrice: `$${estimatedPrice}`,
+                    newGrandTotal: `$${newGrandTotal}`,
+                    newTotalMiles
+                }
             });
         } else {
-            let existingItemsObj = await getCurrentItemsFromDropbox();
-            let existingEntries = normalizeShopEntries(
+            const existingItemsObj = await getCurrentItemsFromDropbox();
+            const existingEntries = normalizeShopEntries(
                 Array.isArray(existingItemsObj.shopEntries) && existingItemsObj.shopEntries.length > 0
                     ? existingItemsObj.shopEntries
                     : existingItemsObj.items
             );
-            let mergedItems = Array.isArray(existingItemsObj.items) ? [...existingItemsObj.items] : [];
+            const mergedItems = Array.isArray(existingItemsObj.items) ? [...existingItemsObj.items] : [];
 
             parsedItems.forEach(newItem => {
                 const clean = newItem.trim();
@@ -1084,13 +1187,18 @@ Rules:
                 }
             });
 
-            let cumulativeCalories = (existingItemsObj.totalCalories || 0) + totalCalories;
-            let cumulativeProtein = (existingItemsObj.totalProtein || 0) + totalProtein;
-            let cumulativePrice = (parseFloat(existingItemsObj.estimatedPrice || 0) + parseFloat(estimatedPrice)).toFixed(2);
+            const cumulativeCalories = (existingItemsObj.totalCalories || 0) + totalCalories;
+            const cumulativeProtein = (existingItemsObj.totalProtein || 0) + totalProtein;
+            const cumulativePrice = (parseFloat(existingItemsObj.estimatedPrice || 0) + parseFloat(estimatedPrice)).toFixed(2);
+
+            const preservedAppName = appName !== 'UNKNOWN'
+                ? appName
+                : (existingItemsObj.appName || cachedShopState.appName || '');
 
             const shouldStartTimer = isShoppingRun && (!existingItemsObj.shopStartedAt || existingItemsObj.status !== 'SHOPPING');
             const itemsPayload = {
                 ...existingItemsObj,
+                appName: preservedAppName,
                 status: isShoppingRun ? 'SHOPPING' : (existingItemsObj.status || orderStatus),
                 items: mergedItems,
                 shopEntries: existingEntries,
@@ -1108,7 +1216,14 @@ Rules:
             return res.json({
                 status: 'success',
                 type: 'ITEMS_ONLY',
-                data: { orderStatus: itemsPayload.status, items: mergedItems, totalCalories: cumulativeCalories, totalProtein: cumulativeProtein, estimatedPrice: `$${cumulativePrice}` }
+                data: {
+                    orderStatus: itemsPayload.status,
+                    appName: preservedAppName,
+                    items: mergedItems,
+                    totalCalories: cumulativeCalories,
+                    totalProtein: cumulativeProtein,
+                    estimatedPrice: `$${cumulativePrice}`
+                }
             });
         }
     } catch (err) {
@@ -1122,7 +1237,7 @@ Rules:
 // =========================================================================
 app.post('/remove-offer', async (req, res) => {
     try {
-        let currentStats = await getShiftStatsFromDropbox();
+        const currentStats = await getShiftStatsFromDropbox();
 
         if (!currentStats.offer_history || currentStats.offer_history.length === 0) {
             return res.json({
@@ -1133,14 +1248,14 @@ app.post('/remove-offer', async (req, res) => {
 
         const lastOffer = currentStats.offer_history.pop();
 
-        let baseGrandTotal = parseFloat(currentStats.grand_total || 0);
-        let baseTotalMiles = parseFloat(currentStats.total_miles || 0);
+        const baseGrandTotal = parseFloat(currentStats.grand_total || 0);
+        const baseTotalMiles = parseFloat(currentStats.total_miles || 0);
 
-        let existingGrandTotal = await readDropboxFloat('/total.txt', baseGrandTotal);
-        let existingTotalMiles = await readDropboxFloat('/miles.txt', baseTotalMiles);
+        const existingGrandTotal = await readDropboxFloat('/total.txt', baseGrandTotal);
+        const existingTotalMiles = await readDropboxFloat('/miles.txt', baseTotalMiles);
 
-        let newGrandTotal = Math.max(0, existingGrandTotal - lastOffer.pay).toFixed(2);
-        let newTotalMiles = Math.max(0, existingTotalMiles - lastOffer.miles).toFixed(1);
+        const newGrandTotal = Math.max(0, existingGrandTotal - lastOffer.pay).toFixed(2);
+        const newTotalMiles = Math.max(0, existingTotalMiles - lastOffer.miles).toFixed(1);
 
         currentStats.grand_total = newGrandTotal;
         currentStats.total_miles = newTotalMiles;
@@ -1209,7 +1324,7 @@ app.post('/add-tip', async (req, res) => {
             return res.status(400).json({ error: 'Invalid tip amount' });
         }
 
-        let currentStats = await getShiftStatsFromDropbox();
+        const currentStats = await getShiftStatsFromDropbox();
 
         const updatedAppTips = (parseFloat(currentStats.app_tips || 0) + tipAmount).toFixed(2);
         const updatedGrandTotal = (parseFloat(currentStats.grand_total || 0) + tipAmount).toFixed(2);
@@ -1323,7 +1438,7 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
             return res.status(400).json({ error: 'Invalid donation amount' });
         }
 
-        let currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
+        const currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
 
         if (type === 'app_tip') {
             currentStats.app_tips = (parseFloat(currentStats.app_tips || 0) + addAmount).toFixed(2);
@@ -1372,11 +1487,11 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
         }
 
         if (type === 'sub' || type === 'subscriber') {
-            const currentSubCount = parseInt(currentStats.subs || 0) + parseInt(addAmount, 10);
+            const currentSubCount = parseInt(currentStats.subs || 0, 10) + (parseInt(addAmount, 10) || 0);
             currentStats.subs = currentSubCount;
 
             if (currentStats.shift_start_subs !== undefined && currentStats.shift_start_subs !== null) {
-                currentStats.shift_start_subs = parseInt(currentStats.shift_start_subs, 10) - parseInt(addAmount, 10);
+                currentStats.shift_start_subs = parseInt(currentStats.shift_start_subs, 10) - (parseInt(addAmount, 10) || 0);
             }
             currentStats.lastUpdated = new Date().toISOString();
             cachedShiftStats = currentStats;
@@ -1531,11 +1646,11 @@ let lastCleanedStatus = "";
 async function checkAndCleanScanningStatus() {
     try {
         const fileDownload = await dbx.filesDownload({ path: '/status.txt' });
-        let contents = fileDownload.result.fileBinary 
-            ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8') 
-            : fileDownload.result.fileBinary;
-            
-        let status = String(contents).trim().toLowerCase();
+        const contents = fileDownload.result.fileBinary
+            ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8')
+            : String(fileDownload.result.fileBinary || '');
+
+        const status = String(contents).trim().toLowerCase();
 
         if ((status === 'scanning' || status === 'charging') && lastCleanedStatus !== status) {
             lastCleanedStatus = status;
