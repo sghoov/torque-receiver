@@ -46,6 +46,8 @@ function createYouTubeChatTracker({
   let reconnectTimer = null;
   let persistTimer = null;
   let isRunning = false;
+  let oauthFatalBackoffUntil = 0;
+  let lastOAuthFatalLogAt = 0;
 
   let firstChatter = null;
   let lastChatter = null;
@@ -55,6 +57,7 @@ function createYouTubeChatTracker({
 
   const giftComboByMessageId = new Map();
   const countedGiftDrops = new Set();
+  const recentGiftBatches = new Map(); // `${channelId}:${count}` -> timestamp ms
   const processedMessageIds = new Set();
   const recentPaidFingerprints = new Map(); // fingerprint -> timestamp ms
   const viewerStats = new Map();
@@ -92,6 +95,23 @@ function createYouTubeChatTracker({
     }
     recentPaidFingerprints.set(key, now);
     return false;
+  }
+
+  function wasRecentGiftBatchCounted(channelId, count, windowMs = 60_000) {
+    const now = Date.now();
+    for (const [k, ts] of recentGiftBatches.entries()) {
+      if (now - ts > windowMs * 3) {
+        recentGiftBatches.delete(k);
+      }
+    }
+    const key = `${String(channelId || '')}:${Number(count || 0)}`;
+    const prev = recentGiftBatches.get(key);
+    return Boolean(prev && now - prev < windowMs);
+  }
+
+  function markGiftBatchCounted(channelId, count) {
+    const key = `${String(channelId || '')}:${Number(count || 0)}`;
+    recentGiftBatches.set(key, Date.now());
   }
 
   function exportRecapSnapshot() {
@@ -227,6 +247,10 @@ function createYouTubeChatTracker({
       return cachedAccessToken ? { Authorization: `Bearer ${cachedAccessToken}` } : {};
     }
 
+    if (Date.now() < oauthFatalBackoffUntil) {
+      throw new Error('YouTube OAuth refresh backed off after invalid_grant; redeploy a valid YOUTUBE_REFRESH_TOKEN.');
+    }
+
     if (!cachedAccessToken || Date.now() >= tokenExpiresAt - 60_000) {
       const res = await fetch('https://oauth2.googleapis.com/token', {
         method: 'POST',
@@ -241,9 +265,17 @@ function createYouTubeChatTracker({
 
       const data = await res.json();
       if (!res.ok || !data.access_token) {
+        if (data && data.error === 'invalid_grant') {
+          oauthFatalBackoffUntil = Date.now() + 15 * 60_000;
+          if (Date.now() - lastOAuthFatalLogAt > 60_000) {
+            lastOAuthFatalLogAt = Date.now();
+            console.error('[YT OAuth] invalid_grant — backing off refresh attempts for 15 minutes.');
+          }
+        }
         throw new Error(`YouTube OAuth refresh failed: ${JSON.stringify(data)}`);
       }
 
+      oauthFatalBackoffUntil = 0;
       cachedAccessToken = data.access_token;
       tokenExpiresAt = Date.now() + Number(data.expires_in || 3600) * 1000;
     }
@@ -289,7 +321,7 @@ function createYouTubeChatTracker({
     if (!Number.isFinite(numDelta) || numDelta === 0) return;
 
     const current = categoryMap.get(cleanName) || 0;
-    const next = current + numDelta;
+    const next = Math.max(0, current + numDelta);
     categoryMap.set(cleanName, isInt ? Math.round(next) : Number(next.toFixed(2)));
   }
 
@@ -343,6 +375,7 @@ function createYouTubeChatTracker({
   function clearRecapMaps() {
     giftComboByMessageId.clear();
     countedGiftDrops.clear();
+    recentGiftBatches.clear();
     processedMessageIds.clear();
     recentPaidFingerprints.clear();
     viewerStats.clear();
@@ -391,12 +424,13 @@ function createYouTubeChatTracker({
       const viewer = getOrCreateViewer(`jewel:${donor}`, donor, false);
       viewer.jewelsAmount += jewelDelta;
     } else if (type === 'member') {
-      const count = Math.max(1, parseInt(giftedCount || amount || 1, 10) || 1);
+      const explicitGift = Math.max(0, parseInt(giftedCount || 0, 10) || 0);
+      const count = Math.max(1, explicitGift || parseInt(amount || 1, 10) || 1);
       state.members = Math.round(Number(state.members || 0) + count);
-      if (giftedCount > 0) {
-        addSupporterTotal(supporterTotals.gifted, donor, giftedCount, true);
+      if (explicitGift > 0) {
+        addSupporterTotal(supporterTotals.gifted, donor, explicitGift, true);
         const viewer = getOrCreateViewer(`gift:${donor}`, donor, false);
-        viewer.giftedMembers += giftedCount;
+        viewer.giftedMembers += explicitGift;
       }
     }
 
@@ -499,6 +533,7 @@ function createYouTubeChatTracker({
         if (messageId) {
           countedGiftDrops.add(String(messageId));
         }
+        markGiftBatchCounted(channelId, count);
 
         state.members = Math.round(Number(state.members || 0) + count);
         addSupporterTotal(supporterTotals.gifted, displayName, count, true);
@@ -514,6 +549,9 @@ function createYouTubeChatTracker({
         : '';
 
       if (parentGiftId && countedGiftDrops.has(parentGiftId)) {
+        return false;
+      }
+      if (!parentGiftId && wasRecentGiftBatchCounted(channelId, 1, 60_000)) {
         return false;
       }
 
@@ -693,8 +731,13 @@ function createYouTubeChatTracker({
         }
       } catch (err) {
         if (!isRunning || err.name === 'AbortError') break;
-        console.error('[YT Chat Poll] Error, retrying:', err.message);
-        pollDelayMs = 8000;
+        const msg = String(err && err.message ? err.message : err);
+        if (msg.includes('backed off after invalid_grant')) {
+          pollDelayMs = 60_000;
+        } else {
+          console.error('[YT Chat Poll] Error, retrying:', msg);
+          pollDelayMs = 8000;
+        }
       }
 
       if (!isRunning) break;
