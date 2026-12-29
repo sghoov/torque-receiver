@@ -1007,7 +1007,7 @@ Rules:
 8. "item_count" is the total number of items shown if it is a shop & deliver or grocery order.
 9. "items" is an array of strings containing ONLY the primary food menu items or grocery items with quantities.
 10. "total_calories" is the estimated total calorie count for all items combined.
-11. "total_protein" is the estimated total protein content in grams (integer) combined for all items.
+11. "total_protein" is the estimated total protein content in grams (integer) combined for all items combined.
 12. "estimated_price" is the estimated total retail price as a float.
 13. "rank" MUST follow the ranking rules, mileage floor, and $1/item threshold.
 14. "reason" MUST be a single punchy, funny, witty 5 word max sentence matching the ACTIVE SEASONAL CONTEXT above (never stale past holidays), Robin Williams energy, R-rated allowed.
@@ -1817,6 +1817,11 @@ function escapeXml(str = '') {
         .replace(/"/g, '&quot;');
 }
 
+function clampWords(str = '', maxWords = 8) {
+    const words = String(str).trim().split(/\s+/).filter(Boolean);
+    return words.slice(0, maxWords).join(' ');
+}
+
 function parseSiriCall(rawText = '') {
     const cleaned = String(rawText)
         .replace(/^(hey siri[, ]*)?(i am |i'm |we are |we're )?(responding to|en route to|headed to|rolling to)\s+/i, '')
@@ -1846,6 +1851,7 @@ function parseSiriCall(rawText = '') {
     return {
         agency,
         type,
+        detail: '',
         location: cleaned || 'ACTIVE SCENE',
         area,
         status: 'EN_ROUTE',
@@ -1865,7 +1871,13 @@ async function parseCallWithGemini(rawText, gps) {
 
     const prompt = [
         'Normalize this voice dispatch into JSON only.',
-        'Keys: agency (CHP|FIRE|EMS|CAD), type (short uppercase), location, area (uppercase city or corridor), status (EN_ROUTE).',
+        'Keys:',
+        '- agency: CAD shorthand (CHP|FIRE|EMS|PD|CAD)',
+        '- type: CAD shorthand/code (short uppercase, e.g. DISTURBANCE, VEHICLE FIRE, COLLISION)',
+        '- detail: 6-8 words of concrete spoken context when provided (no filler like "caller says" or "units responding"); empty string "" if none',
+        '- location: street, highway, or cross-streets',
+        '- area: uppercase city or corridor',
+        '- status: EN_ROUTE',
         `GPS hint: ${gps?.lat ?? ''},${gps?.lon ?? ''}`,
         `Utterance: ${rawText}`
     ].join('\n');
@@ -1980,9 +1992,15 @@ app.post('/api/nightcrawler/respond', async (req, res) => {
         const fallback = parseSiriCall(rawText);
         const ai = rawText ? await parseCallWithGemini(rawText, gps) : null;
 
+        const cadType = clampWords(body.type || ai?.type || fallback.type || 'RESPONSE', 4).toUpperCase().slice(0, 60);
+        const detail = clampWords(body.detail ?? ai?.detail ?? '', 8).slice(0, 100);
+        const combinedType = detail ? `${cadType} · ${detail}` : cadType;
+
         const call = {
             agency: String(body.agency || ai?.agency || fallback.agency || 'CAD').slice(0, 60),
-            type: String(body.type || ai?.type || fallback.type || 'RESPONSE').slice(0, 120),
+            type: combinedType.slice(0, 160),
+            cadType,
+            detail,
             location: String(body.location || ai?.location || fallback.location || 'ACTIVE SCENE').slice(0, 160),
             area: String(body.area || ai?.area || fallback.area || 'BAY AREA').slice(0, 60),
             status: body.status === 'ON_SCENE' ? 'ON_SCENE' : 'EN_ROUTE',
@@ -2242,7 +2260,7 @@ function bindNightcrawlerSocket(socket) {
         if (!payload || !payload.type || !payload.location) return;
         nightcrawlerState.activeCall = {
             agency: String(payload.agency || 'CHP // GOLDEN GATE').slice(0, 60),
-            type: String(payload.type).slice(0, 120),
+            type: String(payload.type).slice(0, 160),
             location: String(payload.location).slice(0, 160),
             area: String(payload.area || 'BAY AREA').slice(0, 60),
             time: String(payload.time || '').slice(0, 20),
