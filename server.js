@@ -50,6 +50,9 @@ function enqueueDropboxMutation(fn) {
     return next;
 }
 
+// In-memory logo buffer cache to avoid re-downloading /logos/* on every offer
+const logoBufferCache = new Map();
+
 // APP BRAND THEME MAP
 const APP_THEMES = {
     "DoorDash": { color: "#FF3008", logoFilename: "dd logo.png" },
@@ -173,13 +176,18 @@ async function appendOfferArchiveLine(offerRecord) {
 async function copyDropboxLogo(sourceLogoFilename) {
     if (!process.env.DROPBOX_REFRESH_TOKEN || !sourceLogoFilename) return;
     try {
-        const fileDownload = await dbx.filesDownload({ path: '/logos/' + sourceLogoFilename });
-
-        const logoBuffer = fileDownload.result.fileBinary
-            ? (Buffer.isBuffer(fileDownload.result.fileBinary)
-                ? fileDownload.result.fileBinary
-                : Buffer.from(fileDownload.result.fileBinary))
-            : Buffer.from('');
+        let logoBuffer = logoBufferCache.get(sourceLogoFilename);
+        if (!logoBuffer) {
+            const fileDownload = await dbx.filesDownload({ path: '/logos/' + sourceLogoFilename });
+            logoBuffer = fileDownload.result.fileBinary
+                ? (Buffer.isBuffer(fileDownload.result.fileBinary)
+                    ? fileDownload.result.fileBinary
+                    : Buffer.from(fileDownload.result.fileBinary))
+                : Buffer.from('');
+            if (logoBuffer.length > 0) {
+                logoBufferCache.set(sourceLogoFilename, logoBuffer);
+            }
+        }
 
         await dbx.filesUpload({
             path: '/gig logo.png',
@@ -189,6 +197,7 @@ async function copyDropboxLogo(sourceLogoFilename) {
 
         console.log(`[Dropbox Logo Sync] Overwrote /gig logo.png in-place with /logos/${sourceLogoFilename}`);
     } catch (err) {
+        logoBufferCache.delete(sourceLogoFilename);
         console.error(`[Dropbox Logo Copy Error]:`, err.status || err.message);
     }
 }
@@ -1493,9 +1502,10 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
                 syncToteboardStateFromStats(cachedShiftStats);
                 await uploadToDropbox('shift_stats.json', JSON.stringify(latest, null, 2));
             });
-            const payload = ytTracker.buildToteboardPayload();
-            io.emit('toteboard_update', payload);
-            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
+            const trackerPayload = ytTracker.buildToteboardPayload();
+            const canonical = buildCanonicalToteboardResponse(cachedShiftStats, trackerPayload);
+            io.emit('toteboard_update', canonical);
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: canonical });
         }
 
         if (type === 'superchat') {
@@ -1505,7 +1515,9 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
                 amount: addAmount,
                 donor: donor || 'Supporter'
             });
-            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
+            const canonical = buildCanonicalToteboardResponse(cachedShiftStats, payload);
+            io.emit('toteboard_update', canonical);
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: canonical });
         }
 
         if (type === 'jewel') {
@@ -1514,7 +1526,9 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
                 amount: parseInt(addAmount, 10) || 1,
                 donor: donor || 'Supporter'
             });
-            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
+            const canonical = buildCanonicalToteboardResponse(cachedShiftStats, payload);
+            io.emit('toteboard_update', canonical);
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: canonical });
         }
 
         if (type === 'member' || type === 'membership') {
@@ -1527,14 +1541,22 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
             });
             await enqueueDropboxMutation(async () => {
                 const latest = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
-                const nextMembers = Math.max(0, Math.round((latest.members || 0) + count));
+                const trackerMembers = payload && payload.members !== undefined ? parseInt(payload.members, 10) : NaN;
+                const stateMembers = parseInt(toteboardState.members, 10);
+                const nextMembers = Number.isFinite(trackerMembers)
+                    ? Math.max(0, trackerMembers)
+                    : (Number.isFinite(stateMembers)
+                        ? Math.max(0, stateMembers)
+                        : Math.max(0, Math.round(Number(latest.members || 0))));
                 toteboardState.members = nextMembers;
                 latest.members = nextMembers;
                 latest.lastUpdated = new Date().toISOString();
                 cachedShiftStats = latest;
                 await uploadToDropbox('shift_stats.json', JSON.stringify(latest, null, 2));
             });
-            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
+            const canonical = buildCanonicalToteboardResponse(cachedShiftStats, payload);
+            io.emit('toteboard_update', canonical);
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: canonical });
         }
 
         if (type === 'sub' || type === 'subscriber') {
@@ -1548,9 +1570,10 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
                 cachedShiftStats = latest;
                 await uploadToDropbox('shift_stats.json', JSON.stringify(latest, null, 2));
             });
-            const payload = ytTracker.buildToteboardPayload();
-            io.emit('toteboard_update', payload);
-            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
+            const trackerPayload = ytTracker.buildToteboardPayload();
+            const canonical = buildCanonicalToteboardResponse(cachedShiftStats, trackerPayload);
+            io.emit('toteboard_update', canonical);
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: canonical });
         }
 
         cachedShiftStats.grand_total = (parseFloat(currentStats.grand_total || 0) + addAmount).toFixed(2);
@@ -1559,8 +1582,10 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
             amount: addAmount,
             donor: donor || 'Supporter'
         });
+        const canonical = buildCanonicalToteboardResponse(cachedShiftStats, payload);
+        io.emit('toteboard_update', canonical);
 
-        res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
+        res.json({ status: 'success', data: cachedShiftStats, toteboard: canonical });
     } catch (err) {
         console.error('Tote board add donation error:', err.message || err);
         res.status(500).json({ error: 'Failed to add donation' });
@@ -1739,7 +1764,7 @@ async function checkAndCleanScanningStatus() {
     }
 }
 
-setInterval(checkAndCleanScanningStatus, 3000);
+setInterval(checkAndCleanScanningStatus, 10000);
 
 // =========================================================================
 // NIGHTCRAWLER HUD // CHP GOLDEN GATE POLLER & SOCKET SYNC
