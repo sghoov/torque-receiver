@@ -399,7 +399,7 @@ function buildCanonicalToteboardResponse(stats, trackerPayload) {
         ? safeStats.offer_history.reduce((sum, o) => sum + (parseFloat(o && o.pay || 0) || 0), 0)
         : 0;
     const appTips = parseFloat(safeStats.app_tips || 0) || 0;
-    const computedGross = offersSum + appTips + shortcutDonations + superchats;
+    const computedGross = offersSum + shortcutDonations + superchats;
     const rawGrandTotal = parseFloat(safeStats.grand_total || 0) || 0;
     const grossEarnings = computedGross > 0 ? Number(computedGross.toFixed(2)) : Number(rawGrandTotal.toFixed(2));
 
