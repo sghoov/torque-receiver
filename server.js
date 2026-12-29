@@ -1887,27 +1887,35 @@ async function parseCallWithGemini(rawText, gps) {
 }
 
 async function geocodeTarget(location, area) {
-    const q = [location, area, 'CA'].filter(Boolean).join(', ');
-    if (!q) return null;
-    if (geocodeCache.has(q)) return geocodeCache.get(q);
+    const cleanedLoc = String(location || '')
+        .replace(/^(fire|collision|crash|accident|hazard|medical|ems)\s+(in|on|at|near)\s+/i, '')
+        .trim();
 
-    try {
-        const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`;
-        const response = await fetch(url, {
-            headers: { 'User-Agent': NWS_USER_AGENT },
-            signal: AbortSignal.timeout(3000)
-        });
-        if (!response.ok) return null;
-        const arr = await response.json();
-        const hit = arr?.[0];
-        if (!hit) return null;
-        const coords = { lat: parseFloat(hit.lat), lon: parseFloat(hit.lon) };
-        if (!Number.isFinite(coords.lat) || !Number.isFinite(coords.lon)) return null;
-        geocodeCache.set(q, coords);
-        return coords;
-    } catch (_) {
-        return null;
+    const candidates = [
+        [cleanedLoc, area, 'CA'].filter(Boolean).join(', '),
+        [area, 'CA'].filter(Boolean).join(', ')
+    ].filter((q, i, arr) => q && arr.indexOf(q) === i);
+
+    for (const q of candidates) {
+        if (geocodeCache.has(q)) return geocodeCache.get(q);
+        try {
+            const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`;
+            const response = await fetch(url, {
+                headers: { 'User-Agent': NWS_USER_AGENT },
+                signal: AbortSignal.timeout(3000)
+            });
+            if (!response.ok) continue;
+            const arr = await response.json();
+            const hit = arr?.[0];
+            if (!hit) continue;
+            const coords = { lat: parseFloat(hit.lat), lon: parseFloat(hit.lon) };
+            if (Number.isFinite(coords.lat) && Number.isFinite(coords.lon)) {
+                geocodeCache.set(q, coords);
+                return coords;
+            }
+        } catch (_) {}
     }
+    return null;
 }
 
 function buildStaticRadarSvg(gps, target, call) {
