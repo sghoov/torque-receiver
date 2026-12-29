@@ -15,7 +15,7 @@ const { createYouTubeChatTracker } = require('./youtube-chat-tracker');
 app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-shop-key');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-shop-key, x-nc-token');
     if (req.method === 'OPTIONS') {
         return res.sendStatus(204);
     }
@@ -39,6 +39,7 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 const RECAP_DROPBOX_PATH = '/recap_state.json';
 const OFFER_ARCHIVE_PATH = '/offer_history_archive.jsonl';
 const SHOP_CONTROL_KEY = process.env.SHOP_CONTROL_KEY || '';
+const NC_WEBHOOK_TOKEN = process.env.NC_WEBHOOK_TOKEN || '';
 const YOUTUBE_CHANNEL_ID = process.env.YOUTUBE_CHANNEL_ID || 'UCVj0qbUz2NhcZrZ5VmnbiyQ';
 const GEMINI_MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 
@@ -1576,7 +1577,7 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
                 await uploadToDropbox('shift_stats.json', JSON.stringify(latest, null, 2));
             });
             const trackerPayload = ytTracker.buildToteboardPayload();
-            const canonical = buildCanonicalToteboardResponse(cachedShiftStats, payload);
+            const canonical = buildCanonicalToteboardResponse(cachedShiftStats, trackerPayload);
             io.emit('toteboard_update', canonical);
             return res.json({ status: 'success', data: cachedShiftStats, toteboard: canonical });
         }
@@ -1772,7 +1773,7 @@ async function checkAndCleanScanningStatus() {
 setInterval(checkAndCleanScanningStatus, 10000);
 
 // =========================================================================
-// NIGHTCRAWLER HUD // CHP GOLDEN GATE + NWS + USGS + GPS SYNC
+// NIGHTCRAWLER HUD // CHP GOLDEN GATE + NWS + USGS + GPS + SIRI RESPOND
 // =========================================================================
 const CHP_GG_CAD_URL =
     process.env.CHP_GG_CAD_URL ||
@@ -1794,6 +1795,205 @@ let nightcrawlerState = {
     usgsLastPoll: null,
     usgsError: null
 };
+
+const geocodeCache = new Map();
+
+function haversineMiles(lat1, lon1, lat2, lon2) {
+    const toRad = (d) => (d * Math.PI) / 180;
+    const R = 3958.8;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function escapeXml(str = '') {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function parseSiriCall(rawText = '') {
+    const cleaned = String(rawText)
+        .replace(/^(hey siri[, ]*)?(i am |i'm |we are |we're )?(responding to|en route to|headed to|rolling to)\s+/i, '')
+        .trim();
+
+    const lower = cleaned.toLowerCase();
+    let agency = 'CAD';
+    let type = 'INCIDENT';
+
+    if (/\b(fire|structure|brush|smoke|hazmat)\b/.test(lower)) {
+        agency = 'FIRE';
+        type = 'FIRE RESPONSE';
+    } else if (/\b(collision|crash|accident|wreck|spinout|tc)\b/.test(lower)) {
+        agency = 'CHP';
+        type = 'COLLISION';
+    } else if (/\b(medical|ems|ambulance|aid)\b/.test(lower)) {
+        agency = 'EMS';
+        type = 'MEDICAL AID';
+    } else if (/\b(hazard|debris|stall|sigalert|closure|flood)\b/.test(lower)) {
+        agency = 'CHP';
+        type = 'ROAD HAZARD';
+    }
+
+    const areaMatch = cleaned.match(/\b(daly city|pacifica|south san francisco|san bruno|millbrae|burlingame|san mateo|colma|half moon bay|san francisco|oakland|marin)\b/i);
+    const area = areaMatch ? areaMatch[1].toUpperCase() : 'BAY AREA';
+
+    return {
+        agency,
+        type,
+        location: cleaned || 'ACTIVE SCENE',
+        area,
+        status: 'EN_ROUTE',
+        time: new Date().toLocaleTimeString('en-US', {
+            timeZone: 'America/Los_Angeles',
+            hour: 'numeric',
+            minute: '2-digit'
+        }),
+        source: 'SIRI'
+    };
+}
+
+async function parseCallWithGemini(rawText, gps) {
+    if (!process.env.GEMINI_API_KEY || process.env.USE_GEMINI_DISPATCH === 'false') {
+        return null;
+    }
+
+    const prompt = [
+        'Normalize this voice dispatch into JSON only.',
+        'Keys: agency (CHP|FIRE|EMS|CAD), type (short uppercase), location, area (uppercase city or corridor), status (EN_ROUTE).',
+        `GPS hint: ${gps?.lat ?? ''},${gps?.lon ?? ''}`,
+        `Utterance: ${rawText}`
+    ].join('\n');
+
+    try {
+        const model = genAI.getGenerativeModel({ model: GEMINI_MODEL_NAME });
+        const result = await Promise.race([
+            model.generateContent(prompt),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Gemini timeout')), 3500))
+        ]);
+        const text = result?.response?.text?.() || '';
+        const match = text.match(/\{[\s\S]*\}/);
+        if (!match) return null;
+        return JSON.parse(match[0]);
+    } catch (err) {
+        console.warn('[Siri Gemini Parser Fallback]:', err.message || err);
+        return null;
+    }
+}
+
+async function geocodeTarget(location, area) {
+    const q = [location, area, 'CA'].filter(Boolean).join(', ');
+    if (!q) return null;
+    if (geocodeCache.has(q)) return geocodeCache.get(q);
+
+    try {
+        const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`;
+        const response = await fetch(url, {
+            headers: { 'User-Agent': NWS_USER_AGENT },
+            signal: AbortSignal.timeout(3000)
+        });
+        if (!response.ok) return null;
+        const arr = await response.json();
+        const hit = arr?.[0];
+        if (!hit) return null;
+        const coords = { lat: parseFloat(hit.lat), lon: parseFloat(hit.lon) };
+        if (!Number.isFinite(coords.lat) || !Number.isFinite(coords.lon)) return null;
+        geocodeCache.set(q, coords);
+        return coords;
+    } catch (_) {
+        return null;
+    }
+}
+
+function buildStaticRadarSvg(gps, target, call) {
+    const w = 180;
+    const h = 92;
+    const hasBoth = gps && typeof gps.lat === 'number' && typeof gps.lon === 'number' && target;
+
+    let carX = 42;
+    let carY = 66;
+    let pinX = 138;
+    let pinY = 28;
+    let distLabel = 'TRACKING';
+
+    if (hasBoth) {
+        const dLat = target.lat - gps.lat;
+        const dLon = target.lon - gps.lon;
+        const maxSpan = Math.max(Math.abs(dLat), Math.abs(dLon), 0.015);
+        const nx = (dLon / maxSpan) * 44;
+        const ny = -(dLat / maxSpan) * 24;
+        carX = Math.round(90 - nx * 0.8);
+        carY = Math.round(46 - ny * 0.8);
+        pinX = Math.round(90 + nx * 0.8);
+        pinY = Math.round(46 + ny * 0.8);
+        const mi = haversineMiles(gps.lat, gps.lon, target.lat, target.lon);
+        distLabel = `${mi.toFixed(1)} MI`;
+    }
+
+    const label = escapeXml(call.area || 'SECTOR');
+    const svg = `
+<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+  <rect width="${w}" height="${h}" rx="8" fill="#09101a"/>
+  <path d="M0 23H${w}M0 46H${w}M0 69H${w}M45 0V${h}M90 0V${h}M135 0V${h}" stroke="#00e5ff" stroke-opacity="0.12" stroke-width="1"/>
+  <circle cx="${pinX}" cy="${pinY}" r="18" fill="none" stroke="#ff2e3d" stroke-opacity="0.28" stroke-width="1.2"/>
+  <line x1="${carX}" y1="${carY}" x2="${pinX}" y2="${pinY}" stroke="#00e5ff" stroke-width="1.6" stroke-dasharray="4 3" stroke-opacity="0.85"/>
+  <circle cx="${carX}" cy="${carY}" r="4.5" fill="#00e5ff" stroke="#ffffff" stroke-width="1.5"/>
+  <circle cx="${pinX}" cy="${pinY}" r="5" fill="#ff2e3d" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="8" y="14" fill="#9fb3c8" font-family="monospace" font-size="9">${label}</text>
+  <text x="${w - 8}" y="${h - 8}" text-anchor="end" fill="#ffd447" font-family="monospace" font-size="9">${distLabel}</text>
+</svg>`.trim();
+
+    return `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
+}
+
+app.post('/api/nightcrawler/respond', async (req, res) => {
+    try {
+        if (NC_WEBHOOK_TOKEN) {
+            const provided = req.headers['x-nc-token'] || req.headers['x-shop-key'] || (req.body && req.body.token);
+            if (provided !== NC_WEBHOOK_TOKEN) {
+                return res.status(401).json({ ok: false, error: 'Unauthorized' });
+            }
+        }
+
+        const body = req.body || {};
+        if (body.clear === true) {
+            nightcrawlerState.activeCall = null;
+            io.emit('nightcrawler_update', { activeCall: null });
+            return res.json({ ok: true, activeCall: null });
+        }
+
+        const gps = getCruisingGpsPayload();
+        const rawText = String(body.text || '').trim();
+        const fallback = parseSiriCall(rawText);
+        const ai = rawText ? await parseCallWithGemini(rawText, gps) : null;
+
+        const call = {
+            agency: String(body.agency || ai?.agency || fallback.agency || 'CAD').slice(0, 60),
+            type: String(body.type || ai?.type || fallback.type || 'RESPONSE').slice(0, 120),
+            location: String(body.location || ai?.location || fallback.location || 'ACTIVE SCENE').slice(0, 160),
+            area: String(body.area || ai?.area || fallback.area || 'BAY AREA').slice(0, 60),
+            status: body.status === 'ON_SCENE' ? 'ON_SCENE' : 'EN_ROUTE',
+            time: String(body.time || fallback.time).slice(0, 20),
+            source: ai ? 'SIRI+AI' : 'SIRI'
+        };
+
+        const targetCoords = await geocodeTarget(call.location, call.area);
+        call.coords = targetCoords || null;
+        call.mapUrl = buildStaticRadarSvg(gps, targetCoords, call);
+
+        nightcrawlerState.activeCall = call;
+        io.emit('nightcrawler_update', { activeCall: call });
+        return res.json({ ok: true, activeCall: call });
+    } catch (err) {
+        console.error('[Nightcrawler Respond Error]:', err.message || err);
+        return res.status(500).json({ ok: false, error: 'Failed to process response update' });
+    }
+});
 
 function decodeHtmlEntityText(html = '') {
     return String(html)
