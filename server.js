@@ -1690,6 +1690,127 @@ async function checkAndCleanScanningStatus() {
 }
 
 setInterval(checkAndCleanScanningStatus, 3000);
+// =========================================================================
+// NIGHTCRAWLER HUD // CHP GOLDEN GATE POLLER & SOCKET SYNC
+// =========================================================================
+const CHP_GG_CAD_URL = process.env.CHP_GG_CAD_URL || 'https://cad.chp.ca.gov/畅/GGCC.aspx';
+const CHP_POLL_INTERVAL_MS = 45000;
+
+let nightcrawlerState = {
+    activeCall: null,
+    chpFeed: [],
+    lastPoll: null,
+    lastError: null
+};
+
+function decodeHtmlEntityText(html = '') {
+    return String(html)
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function parseChpGoldenGateHtml(html = '') {
+    const rows = [...html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
+    const incidents = [];
+
+    for (const match of rows) {
+        const cells = [...match[1].matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)]
+            .map((m) => decodeHtmlEntityText(m[1]));
+        if (cells.length < 4) continue;
+
+        const time = cells.find((c) => /\b\d{1,2}:\d{2}\s*(AM|PM)?\b/i.test(c)) || '';
+        const type = cells[2] || cells[1] || '';
+        const location = cells[cells.length - 2] || '';
+        const area = cells[cells.length - 1] || 'GOLDEN GATE';
+
+        if (!type || !location || /incident\s*type/i.test(type)) continue;
+        incidents.push({ area, time, type, location });
+    }
+
+    return incidents.slice(0, 40);
+}
+
+async function pollChpGoldenGateFeed() {
+    try {
+        const response = await fetch(CHP_GG_CAD_URL, {
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (compatible; PapaGigsNightcrawler/1.0)',
+                'Accept': 'text/html,application/xhtml+xml'
+            },
+            signal: AbortSignal.timeout(12000)
+        });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const html = await response.text();
+        const parsed = parseChpGoldenGateHtml(html);
+        if (parsed.length > 0) {
+            nightcrawlerState.chpFeed = parsed;
+        }
+        nightcrawlerState.lastPoll = new Date().toISOString();
+        nightcrawlerState.lastError = null;
+        io.emit('chp_feed', nightcrawlerState.chpFeed);
+    } catch (err) {
+        nightcrawlerState.lastError = err.message || String(err);
+    }
+}
+
+function bindNightcrawlerSocket(socket) {
+    socket.on('nightcrawler_request_state', () => {
+        socket.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall });
+        socket.emit('chp_feed', nightcrawlerState.chpFeed);
+    });
+
+    socket.on('nightcrawler_set_call', (payload) => {
+        if (!payload || !payload.type || !payload.location) return;
+        nightcrawlerState.activeCall = {
+            agency: String(payload.agency || 'CHP // GOLDEN GATE').slice(0, 60),
+            type: String(payload.type).slice(0, 120),
+            location: String(payload.location).slice(0, 160),
+            area: String(payload.area || 'BAY AREA').slice(0, 60),
+            time: String(payload.time || '').slice(0, 20),
+            status: payload.status === 'ON_SCENE' ? 'ON_SCENE' : 'EN_ROUTE'
+        };
+        io.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall });
+    });
+
+    socket.on('nightcrawler_status', (payload = {}) => {
+        if (!nightcrawlerState.activeCall) return;
+        nightcrawlerState.activeCall.status =
+            payload.status === 'ON_SCENE' ? 'ON_SCENE' : 'EN_ROUTE';
+        io.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall });
+    });
+
+    socket.on('nightcrawler_clear', () => {
+        nightcrawlerState.activeCall = null;
+        io.emit('nightcrawler_update', { activeCall: null });
+    });
+}
+
+io.on('connection', (socket) => {
+    bindNightcrawlerSocket(socket);
+});
+
+app.get('/api/nightcrawler', (req, res) => {
+    res.json({
+        ok: true,
+        activeCall: nightcrawlerState.activeCall,
+        chpFeedCount: nightcrawlerState.chpFeed.length,
+        chpFeed: nightcrawlerState.chpFeed,
+        lastPoll: nightcrawlerState.lastPoll,
+        lastError: nightcrawlerState.lastError
+    });
+});
+
+pollChpGoldenGateFeed();
+setInterval(pollChpGoldenGateFeed, CHP_POLL_INTERVAL_MS);
 
 // =========================================================================
 // SERVER LISTEN
