@@ -1722,46 +1722,67 @@ function decodeHtmlEntityText(html = '') {
 function parseChpGoldenGateHtml(html = '') {
     const rows = [...html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
     const incidents = [];
+    let loggedSample = false;
 
     for (const match of rows) {
-        const cells = [...match[1].matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)]
-            .map((m) => decodeHtmlEntityText(m[1]))
-            .filter(Boolean);
+        const rawCells = [...match[1].matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)]
+            .map((m) => decodeHtmlEntityText(m[1]));
 
-        if (cells.length < 4) continue;
+        const cells = rawCells.filter(Boolean);
+        if (cells.length < 2) continue;
 
-        const first = cells[0].toLowerCase();
         const joined = cells.join(' ');
         if (
-            first === 'details' ||
-            first === 'area' ||
-            /location desc\./i.test(joined) ||
-            /master flood log|\*\*\* flood log/i.test(joined)
+            /^details$/i.test(cells[0]) &&
+            /location desc/i.test(joined)
         ) {
             continue;
         }
 
         const timeIdx = cells.findIndex((c) => /\b\d{1,2}:\d{2}\s*(AM|PM)?\b/i.test(c));
-        const time = timeIdx >= 0 ? cells[timeIdx] : '';
+        if (timeIdx === -1) {
+            if (!loggedSample && cells.some((c) => /collision|hazard|flood|sigalert|closure|mph/i.test(c))) {
+                console.warn('[CHP Parser Sample - No Time]:', rawCells);
+                loggedSample = true;
+            }
+            continue;
+        }
 
-        // CHP CAD layout: [Details, ID, Time, Type, Location, Location Desc., Area]
-        const area = cells[cells.length - 1] || 'GOLDEN GATE';
-        const afterTime = timeIdx >= 0 ? cells.slice(timeIdx + 1, -1) : cells.slice(1, -1);
+        const time = cells[timeIdx];
+        const beforeTime = cells.slice(0, timeIdx).filter((c) => !/^details$/i.test(c));
+        const afterTime = cells.slice(timeIdx + 1);
 
-        const incidentId = /^\d+$/.test(cells[1] || '') ? cells[1] : '';
-        const rawType = afterTime[0] || 'INCIDENT';
+        // Area is usually the last cell on CHP CAD; fallback to first non-Details cell
+        const lastCell = afterTime.length > 0 ? afterTime[afterTime.length - 1] : '';
+        const area =
+            lastCell && !/^(details|media)$/i.test(lastCell) && !/\b\d{1,2}:\d{2}\b/.test(lastCell)
+                ? lastCell
+                : (beforeTime.find((c) => !/^\d+$/.test(c)) || 'GOLDEN GATE');
+
+        const middleCells = afterTime.length > 1 ? afterTime.slice(0, -1) : afterTime;
+        const incidentId = beforeTime.find((c) => /^\d+$/.test(c)) || '';
+        const rawType = middleCells[0] || 'INCIDENT';
         const type = incidentId ? `${incidentId} · ${rawType}` : rawType;
-        const location = afterTime.slice(1).join(' · ') || rawType;
+        const location = middleCells.slice(1).join(' · ') || middleCells[0] || '';
 
-        if (!location || /^media$/i.test(area) || /^media$/i.test(location)) {
+        if (
+            !location ||
+            /^media$/i.test(location) ||
+            /master flood log|\*\*\* flood log/i.test(location)
+        ) {
             continue;
         }
 
         incidents.push({ area, time, type, location });
     }
 
+    if (incidents.length === 0 && rows.length > 0) {
+        console.warn(`[CHP Parser] ${rows.length} <tr> rows seen, 0 matched. Sample row:`, rows[0][1].slice(0, 400));
+    }
+
     return incidents.slice(0, 40);
 }
+
 async function pollChpGoldenGateFeed() {
     try {
         const response = await fetch(CHP_GG_CAD_URL, {
@@ -1781,7 +1802,7 @@ async function pollChpGoldenGateFeed() {
             nightcrawlerState.chpFeed = parsed;
         }
         nightcrawlerState.lastPoll = new Date().toISOString();
-        nightcrawlerState.lastError = null;
+        nightcrawlerState.lastError = parsed.length === 0 ? `Parsed 0 rows (htmlLen=${html.length})` : null;
         io.emit('chp_feed', nightcrawlerState.chpFeed);
     } catch (err) {
         nightcrawlerState.lastError = err.message || String(err);
