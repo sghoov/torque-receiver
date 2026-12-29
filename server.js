@@ -359,6 +359,8 @@ let savedPreviousTripsMiles = 0.0;
 let lastKnownRawMiles = 0.0;
 let currentLat = 37.6017;
 let currentLon = -122.4868;
+let currentHeading = null;
+let currentSpeedMph = 0;
 
 let cachedShopState = getDefaultItemsPayload();
 let cachedShiftStats = getDefaultStats();
@@ -791,6 +793,7 @@ app.get('/live', async (req, res) => {
         const rawSpeedKmh = getParam('kff1001') || 0;
         let speedMph = rawSpeedKmh * 0.621371;
         if (isNaN(speedMph) || speedMph < 0.8 || speedMph > 110) speedMph = 0;
+        currentSpeedMph = speedMph;
 
         if (speedMph > 1.0 && shiftStartTime === null) {
             shiftStartTime = Date.now();
@@ -876,6 +879,7 @@ app.get('/live', async (req, res) => {
         const rawBearing = getParam('kff123b');
         let compassHeading = "--";
         if (rawBearing !== null) {
+            currentHeading = ((rawBearing % 360) + 360) % 360;
             const directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
             const index = Math.round(((rawBearing % 360) / 45)) % 8;
             compassHeading = directions[index];
@@ -893,6 +897,7 @@ app.get('/live', async (req, res) => {
             elevation: elevationDisplay,
             temperature: tempFahrenheit,
             compass: compassHeading,
+            heading: currentHeading,
             lat: currentLat,
             lon: currentLon,
             tripMilesRaw: adjustedTripDistanceMiles,
@@ -1571,7 +1576,7 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
                 await uploadToDropbox('shift_stats.json', JSON.stringify(latest, null, 2));
             });
             const trackerPayload = ytTracker.buildToteboardPayload();
-            const canonical = buildCanonicalToteboardResponse(cachedShiftStats, trackerPayload);
+            const canonical = buildCanonicalToteboardResponse(cachedShiftStats, payload);
             io.emit('toteboard_update', canonical);
             return res.json({ status: 'success', data: cachedShiftStats, toteboard: canonical });
         }
@@ -1767,18 +1772,27 @@ async function checkAndCleanScanningStatus() {
 setInterval(checkAndCleanScanningStatus, 10000);
 
 // =========================================================================
-// NIGHTCRAWLER HUD // CHP GOLDEN GATE POLLER & SOCKET SYNC
+// NIGHTCRAWLER HUD // CHP GOLDEN GATE + NWS + USGS + GPS SYNC
 // =========================================================================
 const CHP_GG_CAD_URL =
     process.env.CHP_GG_CAD_URL ||
     'https://cad.chp.ca.gov/traffic.aspx?__EVENTTARGET=ddlComCenter&ddlComCenter=GGCC';
 const CHP_POLL_INTERVAL_MS = 45000;
+const NWS_POLL_INTERVAL_MS = 240000;
+const USGS_POLL_INTERVAL_MS = 120000;
+const NWS_USER_AGENT = process.env.NWS_USER_AGENT || 'PapaGigsNightcrawler/1.0 (contact@papagigs.local)';
 
 let nightcrawlerState = {
     activeCall: null,
     chpFeed: [],
+    nwsFeed: [],
+    usgsFeed: [],
     lastPoll: null,
-    lastError: null
+    lastError: null,
+    nwsLastPoll: null,
+    nwsError: null,
+    usgsLastPoll: null,
+    usgsError: null
 };
 
 function decodeHtmlEntityText(html = '') {
@@ -1883,10 +1897,137 @@ async function pollChpGoldenGateFeed() {
     }
 }
 
+async function pollNwsAlertsFeed() {
+    try {
+        const lat = Number.isFinite(currentLat) ? currentLat.toFixed(4) : '37.6017';
+        const lon = Number.isFinite(currentLon) ? currentLon.toFixed(4) : '-122.4868';
+        const url = `https://api.weather.gov/alerts/active?point=${lat},${lon}`;
+
+        const response = await fetch(url, {
+            headers: {
+                'User-Agent': NWS_USER_AGENT,
+                'Accept': 'application/geo+json,application/json'
+            },
+            signal: AbortSignal.timeout(12000)
+        });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+        const features = Array.isArray(data?.features) ? data.features : [];
+        const alerts = features.slice(0, 15).map((f, idx) => {
+            const props = f?.properties || {};
+            const sent = props.sent || props.onset || '';
+            const timeStr = sent
+                ? new Date(sent).toLocaleTimeString('en-US', {
+                    timeZone: 'America/Los_Angeles',
+                    hour: 'numeric',
+                    minute: '2-digit'
+                })
+                : 'LIVE';
+            return {
+                id: f?.id || props.id || `nws_${idx}`,
+                source: 'NWS',
+                area: String(props.areaDesc || 'BAY AREA').split(';')[0].trim().slice(0, 48),
+                time: timeStr,
+                type: String(props.event || 'WEATHER ALERT').slice(0, 80),
+                location: String(props.headline || props.description || '').slice(0, 180),
+                severity: String(props.severity || 'Moderate'),
+                geometry: f?.geometry || null
+            };
+        });
+
+        nightcrawlerState.nwsFeed = alerts;
+        nightcrawlerState.nwsLastPoll = new Date().toISOString();
+        nightcrawlerState.nwsError = null;
+        io.emit('nws_feed', nightcrawlerState.nwsFeed);
+    } catch (err) {
+        nightcrawlerState.nwsError = err.message || String(err);
+    }
+}
+
+async function pollUsgsQuakesFeed() {
+    try {
+        const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const url =
+            `https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson` +
+            `&starttime=${encodeURIComponent(since)}` +
+            `&minmagnitude=1.5&minlatitude=36.8&maxlatitude=38.9&minlongitude=-123.3&maxlongitude=-121.4`;
+
+        const response = await fetch(url, {
+            headers: {
+                'User-Agent': NWS_USER_AGENT,
+                'Accept': 'application/json'
+            },
+            signal: AbortSignal.timeout(12000)
+        });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+        const features = Array.isArray(data?.features) ? data.features : [];
+        const quakes = features.slice(0, 20).map((f, idx) => {
+            const props = f?.properties || {};
+            const coords = Array.isArray(f?.geometry?.coordinates) ? f.geometry.coordinates : [];
+            const mag = typeof props.mag === 'number' ? props.mag.toFixed(1) : '?';
+            const timeStr = props.time
+                ? new Date(props.time).toLocaleTimeString('en-US', {
+                    timeZone: 'America/Los_Angeles',
+                    hour: 'numeric',
+                    minute: '2-digit'
+                })
+                : 'LIVE';
+            return {
+                id: f?.id || `usgs_${idx}`,
+                source: 'USGS',
+                area: `M${mag}`,
+                time: timeStr,
+                type: `QUAKE M${mag}`,
+                location: String(props.place || 'Bay Area').slice(0, 140),
+                mag: Number(props.mag || 0),
+                lat: typeof coords[1] === 'number' ? coords[1] : null,
+                lon: typeof coords[0] === 'number' ? coords[0] : null
+            };
+        });
+
+        nightcrawlerState.usgsFeed = quakes;
+        nightcrawlerState.usgsLastPoll = new Date().toISOString();
+        nightcrawlerState.usgsError = null;
+        io.emit('usgs_feed', nightcrawlerState.usgsFeed);
+    } catch (err) {
+        nightcrawlerState.usgsError = err.message || String(err);
+    }
+}
+
+function getCruisingGpsPayload() {
+    return {
+        lat: currentLat,
+        lon: currentLon,
+        heading: currentHeading,
+        speedMph: currentSpeedMph
+    };
+}
+
 function bindNightcrawlerSocket(socket) {
     socket.on('nightcrawler_request_state', () => {
         socket.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall });
         socket.emit('chp_feed', nightcrawlerState.chpFeed);
+        socket.emit('nws_feed', nightcrawlerState.nwsFeed);
+        socket.emit('usgs_feed', nightcrawlerState.usgsFeed);
+        socket.emit('nightcrawler_gps', getCruisingGpsPayload());
+    });
+
+    socket.on('nightcrawler_gps', (payload = {}) => {
+        const lat = Number(payload.lat);
+        const lon = Number(payload.lon);
+        if (Number.isFinite(lat) && lat !== 0) currentLat = lat;
+        if (Number.isFinite(lon) && lon !== 0) currentLon = lon;
+        if (payload.heading !== undefined && payload.heading !== null && Number.isFinite(Number(payload.heading))) {
+            currentHeading = ((Number(payload.heading) % 360) + 360) % 360;
+        }
+        io.emit('nightcrawler_gps', getCruisingGpsPayload());
     });
 
     socket.on('nightcrawler_set_call', (payload) => {
@@ -1925,13 +2066,28 @@ app.get('/api/nightcrawler', (req, res) => {
         activeCall: nightcrawlerState.activeCall,
         chpFeedCount: nightcrawlerState.chpFeed.length,
         chpFeed: nightcrawlerState.chpFeed,
+        nwsFeedCount: nightcrawlerState.nwsFeed.length,
+        nwsFeed: nightcrawlerState.nwsFeed,
+        usgsFeedCount: nightcrawlerState.usgsFeed.length,
+        usgsFeed: nightcrawlerState.usgsFeed,
+        gps: getCruisingGpsPayload(),
         lastPoll: nightcrawlerState.lastPoll,
-        lastError: nightcrawlerState.lastError
+        lastError: nightcrawlerState.lastError,
+        nwsLastPoll: nightcrawlerState.nwsLastPoll,
+        nwsError: nightcrawlerState.nwsError,
+        usgsLastPoll: nightcrawlerState.usgsLastPoll,
+        usgsError: nightcrawlerState.usgsError
     });
 });
 
 pollChpGoldenGateFeed();
 setInterval(pollChpGoldenGateFeed, CHP_POLL_INTERVAL_MS);
+
+pollNwsAlertsFeed();
+setInterval(pollNwsAlertsFeed, NWS_POLL_INTERVAL_MS);
+
+pollUsgsQuakesFeed();
+setInterval(pollUsgsQuakesFeed, USGS_POLL_INTERVAL_MS);
 
 // =========================================================================
 // SERVER LISTEN
