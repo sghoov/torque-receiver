@@ -1728,23 +1728,32 @@ function parseChpGoldenGateHtml(html = '') {
             .map((m) => decodeHtmlEntityText(m[1]))
             .filter(Boolean);
 
-        if (cells.length < 3) continue;
+        if (cells.length < 4) continue;
 
-        const area = cells[0] || 'GOLDEN GATE';
+        const first = cells[0].toLowerCase();
+        const joined = cells.join(' ');
+        if (
+            first === 'details' ||
+            first === 'area' ||
+            /location desc\./i.test(joined) ||
+            /master flood log|\*\*\* flood log/i.test(joined)
+        ) {
+            continue;
+        }
+
         const timeIdx = cells.findIndex((c) => /\b\d{1,2}:\d{2}\s*(AM|PM)?\b/i.test(c));
         const time = timeIdx >= 0 ? cells[timeIdx] : '';
 
-        const remaining = cells.filter((_, i) => i !== 0 && i !== timeIdx);
-        const location = remaining[remaining.length - 1] || '';
-        const type = remaining.length > 1 ? remaining.slice(0, -1).join(' · ') : 'INCIDENT';
+        // CHP CAD layout: [Details, ID, Time, Type, Location, Location Desc., Area]
+        const area = cells[cells.length - 1] || 'GOLDEN GATE';
+        const afterTime = timeIdx >= 0 ? cells.slice(timeIdx + 1, -1) : cells.slice(1, -1);
 
-        if (
-            area.toLowerCase() === 'area' ||
-            /location desc/i.test(location) ||
-            !location ||
-            /^media$/i.test(location) ||
-            /master flood log|\*\*\* flood log/i.test(location)
-        ) {
+        const incidentId = /^\d+$/.test(cells[1] || '') ? cells[1] : '';
+        const rawType = afterTime[0] || 'INCIDENT';
+        const type = incidentId ? `${incidentId} · ${rawType}` : rawType;
+        const location = afterTime.slice(1).join(' · ') || rawType;
+
+        if (!location || /^media$/i.test(area) || /^media$/i.test(location)) {
             continue;
         }
 
@@ -1753,7 +1762,6 @@ function parseChpGoldenGateHtml(html = '') {
 
     return incidents.slice(0, 40);
 }
-
 async function pollChpGoldenGateFeed() {
     try {
         const response = await fetch(CHP_GG_CAD_URL, {
