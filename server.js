@@ -37,9 +37,18 @@ const dbx = new Dropbox({
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
 const RECAP_DROPBOX_PATH = '/recap_state.json';
+const OFFER_ARCHIVE_PATH = '/offer_history_archive.jsonl';
 const SHOP_CONTROL_KEY = process.env.SHOP_CONTROL_KEY || '';
 const YOUTUBE_CHANNEL_ID = process.env.YOUTUBE_CHANNEL_ID || 'UCVj0qbUz2NhcZrZ5VmnbiyQ';
 const GEMINI_MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+
+// Serialize all shift_stats / Dropbox mutations to prevent lost offer_history entries
+let dropboxMutationQueue = Promise.resolve();
+function enqueueDropboxMutation(fn) {
+    const next = dropboxMutationQueue.then(fn, fn);
+    dropboxMutationQueue = next.catch(() => {});
+    return next;
+}
 
 // APP BRAND THEME MAP
 const APP_THEMES = {
@@ -142,20 +151,35 @@ async function uploadToDropbox(filename, content, retries = 3, delay = 400) {
     }
 }
 
+async function appendOfferArchiveLine(offerRecord) {
+    if (!process.env.DROPBOX_REFRESH_TOKEN || !offerRecord) return;
+    try {
+        let existing = '';
+        try {
+            const dl = await dbx.filesDownload({ path: OFFER_ARCHIVE_PATH });
+            existing = dl.result.fileBinary
+                ? Buffer.from(dl.result.fileBinary).toString('utf-8')
+                : String(dl.result.fileBinary || '');
+        } catch (_) {}
+        const line = JSON.stringify(offerRecord) + '\n';
+        const nextContent = (existing ? existing.replace(/\s*$/, '\n') : '') + line;
+        await uploadToDropbox(OFFER_ARCHIVE_PATH, nextContent);
+    } catch (err) {
+        console.warn('[Offer Archive Append Skipped]:', err.message || err);
+    }
+}
+
 // In-place byte copy to overwrite /gig logo.png without deleting it
 async function copyDropboxLogo(sourceLogoFilename) {
     if (!process.env.DROPBOX_REFRESH_TOKEN || !sourceLogoFilename) return;
     try {
         const fileDownload = await dbx.filesDownload({ path: '/logos/' + sourceLogoFilename });
 
-        let logoBuffer;
-        if (fileDownload.result.fileBinary) {
-            logoBuffer = Buffer.isBuffer(fileDownload.result.fileBinary)
+        const logoBuffer = fileDownload.result.fileBinary
+            ? (Buffer.isBuffer(fileDownload.result.fileBinary)
                 ? fileDownload.result.fileBinary
-                : Buffer.from(fileDownload.result.fileBinary);
-        } else {
-            logoBuffer = Buffer.from('');
-        }
+                : Buffer.from(fileDownload.result.fileBinary))
+            : Buffer.from('');
 
         await dbx.filesUpload({
             path: '/gig logo.png',
@@ -191,13 +215,12 @@ async function getShiftStatsFromDropbox() {
     const defaultStats = getDefaultStats();
     try {
         const fileDownload = await dbx.filesDownload({ path: '/shift_stats.json' });
-
         const contents = fileDownload.result.fileBinary
             ? Buffer.from(fileDownload.result.fileBinary).toString('utf-8')
             : String(fileDownload.result.fileBinary || '');
 
         const stats = JSON.parse(contents);
-        if (!stats.offer_history) stats.offer_history = [];
+        if (!Array.isArray(stats.offer_history)) stats.offer_history = [];
         if (!stats.total_miles) stats.total_miles = "0.0";
         if (!stats.app_tips) stats.app_tips = "0.00";
         if (!stats.other_donations) stats.other_donations = "0.00";
@@ -214,7 +237,6 @@ async function getShiftStatsFromDropbox() {
     }
 }
 
-// Normalize shopping item entries into rich objects while preserving item names
 function normalizeShopEntries(rawItems) {
     if (!Array.isArray(rawItems)) return [];
     return rawItems.map((entry, idx) => {
@@ -258,7 +280,6 @@ function getDefaultItemsPayload() {
     };
 }
 
-// Helper to safely read current items from Dropbox JSON
 async function getCurrentItemsFromDropbox() {
     try {
         const fileDownload = await dbx.filesDownload({ path: '/current_items.json' });
@@ -282,7 +303,6 @@ async function getCurrentItemsFromDropbox() {
     }
 }
 
-// Helper to safely read a floating-point value from Dropbox file or default to 0
 async function readDropboxFloat(filePath, defaultValue = 0.0) {
     try {
         const cleanPath = filePath.startsWith('/') ? filePath : '/' + filePath;
@@ -298,7 +318,6 @@ async function readDropboxFloat(filePath, defaultValue = 0.0) {
     }
 }
 
-// Persist and hydrate YouTube recap state via Dropbox so last stream data survives restarts
 async function loadRecapFromDropbox() {
     if (!process.env.DROPBOX_REFRESH_TOKEN) return null;
     try {
@@ -317,35 +336,22 @@ async function saveRecapToDropbox(snapshot) {
     await uploadToDropbox(RECAP_DROPBOX_PATH, JSON.stringify(snapshot, null, 2));
 }
 
-const MILEAGE_RATE = 0.725; // IRS Rate
+const MILEAGE_RATE = 0.725;
 
-// PERSISTENT SERVER STATE STORAGE
 let shortcutStartMiles = null;
 let shortcutMaxRange = null;
-
 let lastKnownAltitudeMeters = null;
 let accumulatedTerrainAdjustmentMiles = 0.0;
-
-// BASELINE SNAPSHOTS FOR RESETS
 let rangeDistanceBaseline = 0.0;
 let sessionMilesBaseline = 0.0;
 let latestRawDistanceMiles = 0.0;
-
-// SHIFT TIMER STATE (SERVER-SIDE)
 let shiftStartTime = null;
-
-// TORQUE AUTO-RESET GUARD STATE
 let savedPreviousTripsMiles = 0.0;
 let lastKnownRawMiles = 0.0;
-
-// STICKY GPS STORAGE
 let currentLat = 37.6017;
 let currentLon = -122.4868;
 
-// IN-MEMORY SHOPPING STATE CACHE (FAST SYNC FOR MOBILE REMOTE & OVERLAY)
 let cachedShopState = getDefaultItemsPayload();
-
-// IN-MEMORY SUPPORT & TOTEBOARD STATE (HYDRATED FROM DROPBOX)
 let cachedShiftStats = getDefaultStats();
 let toteboardState = {
     shortcut_donations: 0,
@@ -428,24 +434,28 @@ function syncToteboardStateFromStats(stats) {
 }
 
 async function saveToteboardStateToDropbox(nextState) {
-    toteboardState = {
-        ...toteboardState,
-        ...nextState
-    };
+    return enqueueDropboxMutation(async () => {
+        const latestStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
+        toteboardState = {
+            ...toteboardState,
+            ...nextState
+        };
 
-    const tipsFixed = Number(toteboardState.shortcut_donations || 0).toFixed(2);
-    const scFixed = Number(toteboardState.superchats || 0).toFixed(2);
-    const memInt = Math.round(Number(toteboardState.members || 0));
-    const jewInt = Math.round(Number(toteboardState.jewels || 0));
+        const tipsFixed = Number(toteboardState.shortcut_donations || 0).toFixed(2);
+        const scFixed = Number(toteboardState.superchats || 0).toFixed(2);
+        const memInt = Math.round(Number(toteboardState.members || 0));
+        const jewInt = Math.round(Number(toteboardState.jewels || 0));
 
-    cachedShiftStats.other_donations = tipsFixed;
-    cachedShiftStats.shortcut_donations = Number(tipsFixed);
-    cachedShiftStats.superchats = scFixed;
-    cachedShiftStats.members = memInt;
-    cachedShiftStats.jewels = jewInt;
-    cachedShiftStats.lastUpdated = new Date().toISOString();
+        latestStats.other_donations = tipsFixed;
+        latestStats.shortcut_donations = Number(tipsFixed);
+        latestStats.superchats = scFixed;
+        latestStats.members = memInt;
+        latestStats.jewels = jewInt;
+        latestStats.lastUpdated = new Date().toISOString();
 
-    await uploadToDropbox('shift_stats.json', JSON.stringify(cachedShiftStats, null, 2));
+        cachedShiftStats = latestStats;
+        await uploadToDropbox('shift_stats.json', JSON.stringify(cachedShiftStats, null, 2));
+    });
 }
 
 const ytTracker = createYouTubeChatTracker({
@@ -473,7 +483,6 @@ async function autoAttachLiveChatOnBoot() {
     }
 }
 
-// Hydrate initial state from Dropbox on boot
 (async () => {
     const initialStats = await getShiftStatsFromDropbox();
     cachedShiftStats = { ...getDefaultStats(), ...initialStats };
@@ -646,48 +655,48 @@ app.post('/api/shop/action', async (req, res) => {
     }
 });
 
-// Helper function to perform a full shift wipe
 async function executeShiftReset() {
-    const freshStats = {
-        ...getDefaultStats(),
-        lastUpdated: new Date().toISOString()
-    };
+    return enqueueDropboxMutation(async () => {
+        const freshStats = {
+            ...getDefaultStats(),
+            lastUpdated: new Date().toISOString()
+        };
 
-    const emptyItemsObject = getDefaultItemsPayload();
+        const emptyItemsObject = getDefaultItemsPayload();
 
-    const emptyOfferObject = {
-        pay: "$0.00",
-        miles: "0.0",
-        merchant: "READY",
-        rank: "NONE",
-        reason: "",
-        timestamp: Date.now()
-    };
+        const emptyOfferObject = {
+            pay: "$0.00",
+            miles: "0.0",
+            merchant: "READY",
+            rank: "NONE",
+            reason: "",
+            timestamp: Date.now()
+        };
 
-    const resetFiles = [
-        { name: 'current_offer.txt', content: '$0.00' },
-        { name: 'offer_miles.txt', content: '0.0' },
-        { name: 'merchant_name.txt', content: 'READY' },
-        { name: 'offer_rank.txt', content: 'NONE' },
-        { name: 'current_offer.json', content: JSON.stringify(emptyOfferObject, null, 2) },
-        { name: 'total.txt', content: '$0.00' },
-        { name: 'miles.txt', content: '0.0' },
-        { name: 'current_items.json', content: JSON.stringify(emptyItemsObject, null, 2) },
-        { name: 'shift_stats.json', content: JSON.stringify(freshStats, null, 2) }
-    ];
+        const resetFiles = [
+            { name: 'current_offer.txt', content: '$0.00' },
+            { name: 'offer_miles.txt', content: '0.0' },
+            { name: 'merchant_name.txt', content: 'READY' },
+            { name: 'offer_rank.txt', content: 'NONE' },
+            { name: 'current_offer.json', content: JSON.stringify(emptyOfferObject, null, 2) },
+            { name: 'total.txt', content: '$0.00' },
+            { name: 'miles.txt', content: '0.0' },
+            { name: 'current_items.json', content: JSON.stringify(emptyItemsObject, null, 2) },
+            { name: 'shift_stats.json', content: JSON.stringify(freshStats, null, 2) }
+        ];
 
-    for (const file of resetFiles) {
-        await uploadToDropbox(file.name, file.content);
-    }
+        for (const file of resetFiles) {
+            await uploadToDropbox(file.name, file.content);
+        }
 
-    cachedShopState = emptyItemsObject;
-    cachedShiftStats = freshStats;
-    syncToteboardStateFromStats(cachedShiftStats);
+        cachedShopState = emptyItemsObject;
+        cachedShiftStats = freshStats;
+        syncToteboardStateFromStats(cachedShiftStats);
 
-    return freshStats;
+        return freshStats;
+    });
 }
 
-// Full Shift Reset Route (Clears telemetry, tote board & chat/recap stats)
 app.get('/reset-shift', async (req, res) => {
     try {
         await executeShiftReset();
@@ -1042,40 +1051,6 @@ Rules:
             const miles = milesNum.toFixed(1);
             const theme = APP_THEMES[effectiveApp] || { color: "#FF3008", logoFilename: "dd logo.png" };
 
-            const currentStats = await getShiftStatsFromDropbox();
-
-            const baseGrandTotal = parseFloat(currentStats.grand_total || 0);
-            const baseTotalMiles = parseFloat(currentStats.total_miles || 0);
-
-            const existingGrandTotal = await readDropboxFloat('/total.txt', baseGrandTotal);
-            const existingTotalMiles = await readDropboxFloat('/miles.txt', baseTotalMiles);
-
-            const newGrandTotal = (existingGrandTotal + payNum).toFixed(2);
-            const newTotalMiles = (existingTotalMiles + milesNum).toFixed(1);
-
-            currentStats.grand_total = newGrandTotal;
-            currentStats.total_miles = newTotalMiles;
-            currentStats.last_offer = {
-                appName: effectiveApp,
-                merchant: merchant || "DELIVERY OFFER",
-                pay: `$${pay}`,
-                miles,
-                rank: aiRank,
-                reason,
-                friction,
-                orderStatus,
-                items: parsedItems,
-                totalCalories,
-                totalProtein,
-                estimatedPrice: `$${estimatedPrice}`,
-                themeColor: theme.color,
-                logoFilename: theme.logoFilename
-            };
-
-            if (tipNum > 0) {
-                currentStats.app_tips = (parseFloat(currentStats.app_tips || 0) + tipNum).toFixed(2);
-            }
-
             const offerRecord = {
                 id: Date.now(),
                 appName: effectiveApp,
@@ -1093,51 +1068,91 @@ Rules:
                 estimatedPrice: parseFloat(estimatedPrice),
                 timestamp: new Date().toISOString()
             };
-            currentStats.offer_history.push(offerRecord);
-            currentStats.lastUpdated = new Date().toISOString();
 
-            cachedShiftStats = { ...getDefaultStats(), ...currentStats };
-            syncToteboardStateFromStats(cachedShiftStats);
+            const { newGrandTotal, newTotalMiles, itemsPayload } = await enqueueDropboxMutation(async () => {
+                const currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
 
-            const shopEntries = normalizeShopEntries(parsedItems);
-            const itemsPayload = {
-                status: orderStatus,
-                merchant: merchant || "DELIVERY OFFER",
-                appName: effectiveApp,
-                items: parsedItems,
-                shopEntries,
-                shopStartedAt: isShoppingRun ? Date.now() : null,
-                shopBonusSeconds: 0,
-                totalCalories,
-                totalProtein,
-                estimatedPrice: parseFloat(estimatedPrice)
-            };
-            cachedShopState = itemsPayload;
+                const baseGrandTotal = parseFloat(currentStats.grand_total || 0);
+                const baseTotalMiles = parseFloat(currentStats.total_miles || 0);
 
-            const currentOfferPayload = {
-                pay: `$${pay}`,
-                miles,
-                merchant: merchant || "DELIVERY OFFER",
-                rank: aiRank,
-                reason,
-                timestamp: Date.now()
-            };
+                const existingGrandTotal = await readDropboxFloat('/total.txt', baseGrandTotal);
+                const existingTotalMiles = await readDropboxFloat('/miles.txt', baseTotalMiles);
 
-            const filesToUpload = [
-                { name: 'current_offer.txt', content: `$${pay}` },
-                { name: 'offer_miles.txt', content: miles },
-                { name: 'merchant_name.txt', content: merchant || "DELIVERY OFFER" },
-                { name: 'offer_rank.txt', content: aiRank },
-                { name: 'current_offer.json', content: JSON.stringify(currentOfferPayload, null, 2) },
-                { name: 'total.txt', content: `$${newGrandTotal}` },
-                { name: 'miles.txt', content: newTotalMiles },
-                { name: 'current_items.json', content: JSON.stringify(itemsPayload, null, 2) },
-                { name: 'shift_stats.json', content: JSON.stringify(currentStats, null, 2) }
-            ];
+                const nextGrandTotal = (existingGrandTotal + payNum).toFixed(2);
+                const nextTotalMiles = (existingTotalMiles + milesNum).toFixed(1);
 
-            for (const file of filesToUpload) {
-                await uploadToDropbox(file.name, file.content);
-            }
+                currentStats.grand_total = nextGrandTotal;
+                currentStats.total_miles = nextTotalMiles;
+                currentStats.last_offer = {
+                    appName: effectiveApp,
+                    merchant: merchant || "DELIVERY OFFER",
+                    pay: `$${pay}`,
+                    miles,
+                    rank: aiRank,
+                    reason,
+                    friction,
+                    orderStatus,
+                    items: parsedItems,
+                    totalCalories,
+                    totalProtein,
+                    estimatedPrice: `$${estimatedPrice}`,
+                    themeColor: theme.color,
+                    logoFilename: theme.logoFilename
+                };
+
+                if (tipNum > 0) {
+                    currentStats.app_tips = (parseFloat(currentStats.app_tips || 0) + tipNum).toFixed(2);
+                }
+
+                currentStats.offer_history.push(offerRecord);
+                currentStats.lastUpdated = new Date().toISOString();
+
+                cachedShiftStats = currentStats;
+                syncToteboardStateFromStats(cachedShiftStats);
+
+                const shopEntries = normalizeShopEntries(parsedItems);
+                const nextItemsPayload = {
+                    status: orderStatus,
+                    merchant: merchant || "DELIVERY OFFER",
+                    appName: effectiveApp,
+                    items: parsedItems,
+                    shopEntries,
+                    shopStartedAt: isShoppingRun ? Date.now() : null,
+                    shopBonusSeconds: 0,
+                    totalCalories,
+                    totalProtein,
+                    estimatedPrice: parseFloat(estimatedPrice)
+                };
+                cachedShopState = nextItemsPayload;
+
+                const currentOfferPayload = {
+                    pay: `$${pay}`,
+                    miles,
+                    merchant: merchant || "DELIVERY OFFER",
+                    rank: aiRank,
+                    reason,
+                    timestamp: Date.now()
+                };
+
+                const filesToUpload = [
+                    { name: 'current_offer.txt', content: `$${pay}` },
+                    { name: 'offer_miles.txt', content: miles },
+                    { name: 'merchant_name.txt', content: merchant || "DELIVERY OFFER" },
+                    { name: 'offer_rank.txt', content: aiRank },
+                    { name: 'current_offer.json', content: JSON.stringify(currentOfferPayload, null, 2) },
+                    { name: 'total.txt', content: `$${nextGrandTotal}` },
+                    { name: 'miles.txt', content: nextTotalMiles },
+                    { name: 'current_items.json', content: JSON.stringify(nextItemsPayload, null, 2) },
+                    { name: 'shift_stats.json', content: JSON.stringify(currentStats, null, 2) }
+                ];
+
+                for (const file of filesToUpload) {
+                    await uploadToDropbox(file.name, file.content);
+                }
+
+                await appendOfferArchiveLine(offerRecord);
+                return { newGrandTotal: nextGrandTotal, newTotalMiles: nextTotalMiles, itemsPayload: nextItemsPayload };
+            });
 
             if (appName !== 'UNKNOWN') {
                 await copyDropboxLogo(theme.logoFilename);
@@ -1237,75 +1252,79 @@ Rules:
 // =========================================================================
 app.post('/remove-offer', async (req, res) => {
     try {
-        const currentStats = await getShiftStatsFromDropbox();
+        const result = await enqueueDropboxMutation(async () => {
+            const currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
 
-        if (!currentStats.offer_history || currentStats.offer_history.length === 0) {
-            return res.json({
-                status: 'error',
-                message: 'No recent offer found in history to remove.'
-            });
-        }
-
-        const lastOffer = currentStats.offer_history.pop();
-
-        const baseGrandTotal = parseFloat(currentStats.grand_total || 0);
-        const baseTotalMiles = parseFloat(currentStats.total_miles || 0);
-
-        const existingGrandTotal = await readDropboxFloat('/total.txt', baseGrandTotal);
-        const existingTotalMiles = await readDropboxFloat('/miles.txt', baseTotalMiles);
-
-        const newGrandTotal = Math.max(0, existingGrandTotal - lastOffer.pay).toFixed(2);
-        const newTotalMiles = Math.max(0, existingTotalMiles - lastOffer.miles).toFixed(1);
-
-        currentStats.grand_total = newGrandTotal;
-        currentStats.total_miles = newTotalMiles;
-        if (lastOffer.tip > 0) {
-            currentStats.app_tips = Math.max(0, parseFloat(currentStats.app_tips || 0) - lastOffer.tip).toFixed(2);
-        }
-        currentStats.lastUpdated = new Date().toISOString();
-
-        cachedShiftStats = { ...getDefaultStats(), ...currentStats };
-        syncToteboardStateFromStats(cachedShiftStats);
-
-        const emptyItemsObject = getDefaultItemsPayload();
-        cachedShopState = emptyItemsObject;
-
-        const emptyOfferObject = {
-            pay: "$0.00",
-            miles: "0.0",
-            merchant: "[CANCELED]",
-            rank: "NONE",
-            reason: "",
-            timestamp: Date.now()
-        };
-
-        const filesToUpload = [
-            { name: 'current_offer.txt', content: '$0.00' },
-            { name: 'offer_miles.txt', content: '0.0' },
-            { name: 'merchant_name.txt', content: '[CANCELED]' },
-            { name: 'offer_rank.txt', content: 'NONE' },
-            { name: 'current_offer.json', content: JSON.stringify(emptyOfferObject, null, 2) },
-            { name: 'total.txt', content: `$${newGrandTotal}` },
-            { name: 'miles.txt', content: newTotalMiles },
-            { name: 'current_items.json', content: JSON.stringify(emptyItemsObject, null, 2) },
-            { name: 'shift_stats.json', content: JSON.stringify(currentStats, null, 2) }
-        ];
-
-        for (const file of filesToUpload) {
-            await uploadToDropbox(file.name, file.content);
-        }
-
-        io.emit('items_update', emptyItemsObject);
-
-        res.json({
-            status: 'success',
-            message: `Removed $${lastOffer.pay.toFixed(2)} / ${lastOffer.miles} mi (${lastOffer.merchant})`,
-            data: {
-                removedOffer: lastOffer,
-                newGrandTotal: `$${newGrandTotal}`,
-                newTotalMiles
+            if (!currentStats.offer_history || currentStats.offer_history.length === 0) {
+                return {
+                    status: 'error',
+                    message: 'No recent offer found in history to remove.'
+                };
             }
+
+            const lastOffer = currentStats.offer_history.pop();
+
+            const baseGrandTotal = parseFloat(currentStats.grand_total || 0);
+            const baseTotalMiles = parseFloat(currentStats.total_miles || 0);
+
+            const existingGrandTotal = await readDropboxFloat('/total.txt', baseGrandTotal);
+            const existingTotalMiles = await readDropboxFloat('/miles.txt', baseTotalMiles);
+
+            const newGrandTotal = Math.max(0, existingGrandTotal - lastOffer.pay).toFixed(2);
+            const newTotalMiles = Math.max(0, existingTotalMiles - lastOffer.miles).toFixed(1);
+
+            currentStats.grand_total = newGrandTotal;
+            currentStats.total_miles = newTotalMiles;
+            if (lastOffer.tip > 0) {
+                currentStats.app_tips = Math.max(0, parseFloat(currentStats.app_tips || 0) - lastOffer.tip).toFixed(2);
+            }
+            currentStats.lastUpdated = new Date().toISOString();
+
+            cachedShiftStats = currentStats;
+            syncToteboardStateFromStats(cachedShiftStats);
+
+            const emptyItemsObject = getDefaultItemsPayload();
+            cachedShopState = emptyItemsObject;
+
+            const emptyOfferObject = {
+                pay: "$0.00",
+                miles: "0.0",
+                merchant: "[CANCELED]",
+                rank: "NONE",
+                reason: "",
+                timestamp: Date.now()
+            };
+
+            const filesToUpload = [
+                { name: 'current_offer.txt', content: '$0.00' },
+                { name: 'offer_miles.txt', content: '0.0' },
+                { name: 'merchant_name.txt', content: '[CANCELED]' },
+                { name: 'offer_rank.txt', content: 'NONE' },
+                { name: 'current_offer.json', content: JSON.stringify(emptyOfferObject, null, 2) },
+                { name: 'total.txt', content: `$${newGrandTotal}` },
+                { name: 'miles.txt', content: newTotalMiles },
+                { name: 'current_items.json', content: JSON.stringify(emptyItemsObject, null, 2) },
+                { name: 'shift_stats.json', content: JSON.stringify(currentStats, null, 2) }
+            ];
+
+            for (const file of filesToUpload) {
+                await uploadToDropbox(file.name, file.content);
+            }
+
+            io.emit('items_update', emptyItemsObject);
+
+            return {
+                status: 'success',
+                message: `Removed $${lastOffer.pay.toFixed(2)} / ${lastOffer.miles} mi (${lastOffer.merchant})`,
+                data: {
+                    removedOffer: lastOffer,
+                    newGrandTotal: `$${newGrandTotal}`,
+                    newTotalMiles
+                }
+            };
         });
+
+        res.json(result);
     } catch (err) {
         console.error('Remove Offer Error:', err.message || err);
         res.status(500).json({ error: 'Failed to remove last offer', details: err.message });
@@ -1324,28 +1343,29 @@ app.post('/add-tip', async (req, res) => {
             return res.status(400).json({ error: 'Invalid tip amount' });
         }
 
-        const currentStats = await getShiftStatsFromDropbox();
+        const payload = await enqueueDropboxMutation(async () => {
+            const currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
 
-        const updatedAppTips = (parseFloat(currentStats.app_tips || 0) + tipAmount).toFixed(2);
-        const updatedGrandTotal = (parseFloat(currentStats.grand_total || 0) + tipAmount).toFixed(2);
+            const updatedAppTips = (parseFloat(currentStats.app_tips || 0) + tipAmount).toFixed(2);
+            const updatedGrandTotal = (parseFloat(currentStats.grand_total || 0) + tipAmount).toFixed(2);
 
-        currentStats.app_tips = updatedAppTips;
-        currentStats.grand_total = updatedGrandTotal;
-        currentStats.lastUpdated = new Date().toISOString();
+            currentStats.app_tips = updatedAppTips;
+            currentStats.grand_total = updatedGrandTotal;
+            currentStats.lastUpdated = new Date().toISOString();
 
-        cachedShiftStats = { ...getDefaultStats(), ...currentStats };
-        syncToteboardStateFromStats(cachedShiftStats);
+            cachedShiftStats = currentStats;
+            syncToteboardStateFromStats(cachedShiftStats);
 
-        await uploadToDropbox('shift_stats.json', JSON.stringify(currentStats, null, 2));
+            await uploadToDropbox('shift_stats.json', JSON.stringify(currentStats, null, 2));
 
-        res.json({
-            status: 'success',
-            data: {
+            return {
                 app_tips: updatedAppTips,
                 stream_tips: currentStats.stream_tips || "0.00",
                 grand_total: `$${updatedGrandTotal}`
-            }
+            };
         });
+
+        res.json({ status: 'success', data: payload });
     } catch (err) {
         console.error('Add Tip Error:', err.message || err);
         res.status(500).json({ error: 'Failed to record tip' });
@@ -1405,24 +1425,41 @@ app.post('/api/toteboard/adjust', async (req, res) => {
             return res.status(400).json({ error: 'Invalid delta' });
         }
 
-        const currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
-        if (type === 'superchat') {
-            toteboardState.superchats = Math.max(0, Number(((toteboardState.superchats || 0) + numDelta).toFixed(2)));
-        } else if (type === 'donation' || type === 'shortcut_donation') {
-            toteboardState.shortcut_donations = Math.max(0, Number(((toteboardState.shortcut_donations || 0) + numDelta).toFixed(2)));
-        } else if (type === 'member' || type === 'membership') {
-            toteboardState.members = Math.max(0, Math.round((toteboardState.members || 0) + numDelta));
-        } else if (type === 'jewel') {
-            toteboardState.jewels = Math.max(0, Math.round((toteboardState.jewels || 0) + numDelta));
-        } else {
-            return res.status(400).json({ error: 'Unsupported adjustment type' });
+        const result = await enqueueDropboxMutation(async () => {
+            const currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
+            if (type === 'superchat') {
+                toteboardState.superchats = Math.max(0, Number(((toteboardState.superchats || 0) + numDelta).toFixed(2)));
+            } else if (type === 'donation' || type === 'shortcut_donation') {
+                toteboardState.shortcut_donations = Math.max(0, Number(((toteboardState.shortcut_donations || 0) + numDelta).toFixed(2)));
+            } else if (type === 'member' || type === 'membership') {
+                toteboardState.members = Math.max(0, Math.round((toteboardState.members || 0) + numDelta));
+            } else if (type === 'jewel') {
+                toteboardState.jewels = Math.max(0, Math.round((toteboardState.jewels || 0) + numDelta));
+            } else {
+                return { error: 'Unsupported adjustment type', statusCode: 400 };
+            }
+
+            currentStats.other_donations = Number(toteboardState.shortcut_donations || 0).toFixed(2);
+            currentStats.shortcut_donations = Number(currentStats.other_donations);
+            currentStats.superchats = Number(toteboardState.superchats || 0).toFixed(2);
+            currentStats.members = Math.round(Number(toteboardState.members || 0));
+            currentStats.jewels = Math.round(Number(toteboardState.jewels || 0));
+            currentStats.lastUpdated = new Date().toISOString();
+
+            cachedShiftStats = currentStats;
+            await uploadToDropbox('shift_stats.json', JSON.stringify(cachedShiftStats, null, 2));
+
+            const trackerPayload = ytTracker.buildToteboardPayload();
+            const canonical = buildCanonicalToteboardResponse(currentStats, trackerPayload);
+            return { canonical };
+        });
+
+        if (result.error) {
+            return res.status(result.statusCode || 400).json({ error: result.error });
         }
 
-        await saveToteboardStateToDropbox(toteboardState);
-        const trackerPayload = ytTracker.buildToteboardPayload();
-        const canonical = buildCanonicalToteboardResponse(currentStats, trackerPayload);
-        io.emit('toteboard_update', canonical);
-        res.json({ status: 'success', toteboard: canonical, donor });
+        io.emit('toteboard_update', result.canonical);
+        res.json({ status: 'success', toteboard: result.canonical, donor });
     } catch (err) {
         console.error('Tote board adjust error:', err.message || err);
         res.status(500).json({ error: 'Failed to adjust toteboard' });
@@ -1441,19 +1478,21 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
         const currentStats = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
 
         if (type === 'app_tip') {
-            currentStats.app_tips = (parseFloat(currentStats.app_tips || 0) + addAmount).toFixed(2);
-            cachedShiftStats = currentStats;
-            syncToteboardStateFromStats(cachedShiftStats);
-            await uploadToDropbox('shift_stats.json', JSON.stringify(currentStats, null, 2));
+            await enqueueDropboxMutation(async () => {
+                const latest = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
+                latest.app_tips = (parseFloat(latest.app_tips || 0) + addAmount).toFixed(2);
+                latest.lastUpdated = new Date().toISOString();
+                cachedShiftStats = latest;
+                syncToteboardStateFromStats(cachedShiftStats);
+                await uploadToDropbox('shift_stats.json', JSON.stringify(latest, null, 2));
+            });
             const payload = ytTracker.buildToteboardPayload();
             io.emit('toteboard_update', payload);
-            return res.json({ status: 'success', data: currentStats, toteboard: payload });
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
         }
 
         if (type === 'superchat') {
-            currentStats.grand_total = (parseFloat(currentStats.grand_total || 0) + addAmount).toFixed(2);
-            cachedShiftStats = currentStats;
-            syncToteboardStateFromStats(cachedShiftStats);
+            cachedShiftStats.grand_total = (parseFloat(currentStats.grand_total || 0) + addAmount).toFixed(2);
             const payload = await ytTracker.recordDonationAdjustment({
                 type: 'superchat',
                 amount: addAmount,
@@ -1463,8 +1502,6 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
         }
 
         if (type === 'jewel') {
-            cachedShiftStats = currentStats;
-            syncToteboardStateFromStats(cachedShiftStats);
             const payload = await ytTracker.recordDonationAdjustment({
                 type: 'jewel',
                 amount: parseInt(addAmount, 10) || 1,
@@ -1475,8 +1512,6 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
 
         if (type === 'member' || type === 'membership') {
             const count = Math.max(1, parseInt(giftedCount || addAmount || 1, 10) || 1);
-            cachedShiftStats = currentStats;
-            syncToteboardStateFromStats(cachedShiftStats);
             const payload = await ytTracker.recordDonationAdjustment({
                 type: 'member',
                 amount: count,
@@ -1487,23 +1522,22 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
         }
 
         if (type === 'sub' || type === 'subscriber') {
-            const currentSubCount = parseInt(currentStats.subs || 0, 10) + (parseInt(addAmount, 10) || 0);
-            currentStats.subs = currentSubCount;
-
-            if (currentStats.shift_start_subs !== undefined && currentStats.shift_start_subs !== null) {
-                currentStats.shift_start_subs = parseInt(currentStats.shift_start_subs, 10) - (parseInt(addAmount, 10) || 0);
-            }
-            currentStats.lastUpdated = new Date().toISOString();
-            cachedShiftStats = currentStats;
-            await uploadToDropbox('shift_stats.json', JSON.stringify(currentStats, null, 2));
+            await enqueueDropboxMutation(async () => {
+                const latest = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
+                latest.subs = parseInt(latest.subs || 0, 10) + (parseInt(addAmount, 10) || 0);
+                if (latest.shift_start_subs !== undefined && latest.shift_start_subs !== null) {
+                    latest.shift_start_subs = parseInt(latest.shift_start_subs, 10) - (parseInt(addAmount, 10) || 0);
+                }
+                latest.lastUpdated = new Date().toISOString();
+                cachedShiftStats = latest;
+                await uploadToDropbox('shift_stats.json', JSON.stringify(latest, null, 2));
+            });
             const payload = ytTracker.buildToteboardPayload();
             io.emit('toteboard_update', payload);
-            return res.json({ status: 'success', data: currentStats, toteboard: payload });
+            return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
         }
 
-        currentStats.grand_total = (parseFloat(currentStats.grand_total || 0) + addAmount).toFixed(2);
-        cachedShiftStats = currentStats;
-        syncToteboardStateFromStats(cachedShiftStats);
+        cachedShiftStats.grand_total = (parseFloat(currentStats.grand_total || 0) + addAmount).toFixed(2);
         const payload = await ytTracker.recordDonationAdjustment({
             type: 'donation',
             amount: addAmount,
@@ -1752,7 +1786,6 @@ function parseChpGoldenGateHtml(html = '') {
         const beforeTime = cells.slice(0, timeIdx).filter((c) => !/^details$/i.test(c));
         const afterTime = cells.slice(timeIdx + 1);
 
-        // Area is usually the last cell on CHP CAD; fallback to first non-Details cell
         const lastCell = afterTime.length > 0 ? afterTime[afterTime.length - 1] : '';
         const area =
             lastCell && !/^(details|media)$/i.test(lastCell) && !/\b\d{1,2}:\d{2}\b/.test(lastCell)
