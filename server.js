@@ -1690,10 +1690,13 @@ async function checkAndCleanScanningStatus() {
 }
 
 setInterval(checkAndCleanScanningStatus, 3000);
+
 // =========================================================================
 // NIGHTCRAWLER HUD // CHP GOLDEN GATE POLLER & SOCKET SYNC
 // =========================================================================
-const CHP_GG_CAD_URL = process.env.CHP_GG_CAD_URL || 'https://cad.chp.ca.gov/畅/GGCC.aspx';
+const CHP_GG_CAD_URL =
+    process.env.CHP_GG_CAD_URL ||
+    'https://cad.chp.ca.gov/traffic.aspx?__EVENTTARGET=ddlComCenter&ddlComCenter=GGCC';
 const CHP_POLL_INTERVAL_MS = 45000;
 
 let nightcrawlerState = {
@@ -1705,11 +1708,12 @@ let nightcrawlerState = {
 
 function decodeHtmlEntityText(html = '') {
     return String(html)
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/gi, "'")
         .replace(/<[^>]+>/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
@@ -1721,15 +1725,29 @@ function parseChpGoldenGateHtml(html = '') {
 
     for (const match of rows) {
         const cells = [...match[1].matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)]
-            .map((m) => decodeHtmlEntityText(m[1]));
-        if (cells.length < 4) continue;
+            .map((m) => decodeHtmlEntityText(m[1]))
+            .filter(Boolean);
 
-        const time = cells.find((c) => /\b\d{1,2}:\d{2}\s*(AM|PM)?\b/i.test(c)) || '';
-        const type = cells[2] || cells[1] || '';
-        const location = cells[cells.length - 2] || '';
-        const area = cells[cells.length - 1] || 'GOLDEN GATE';
+        if (cells.length < 3) continue;
 
-        if (!type || !location || /incident\s*type/i.test(type)) continue;
+        const area = cells[0] || 'GOLDEN GATE';
+        const timeIdx = cells.findIndex((c) => /\b\d{1,2}:\d{2}\s*(AM|PM)?\b/i.test(c));
+        const time = timeIdx >= 0 ? cells[timeIdx] : '';
+
+        const remaining = cells.filter((_, i) => i !== 0 && i !== timeIdx);
+        const location = remaining[remaining.length - 1] || '';
+        const type = remaining.length > 1 ? remaining.slice(0, -1).join(' · ') : 'INCIDENT';
+
+        if (
+            area.toLowerCase() === 'area' ||
+            /location desc/i.test(location) ||
+            !location ||
+            /^media$/i.test(location) ||
+            /master flood log|\*\*\* flood log/i.test(location)
+        ) {
+            continue;
+        }
+
         incidents.push({ area, time, type, location });
     }
 
@@ -1817,6 +1835,6 @@ setInterval(pollChpGoldenGateFeed, CHP_POLL_INTERVAL_MS);
 // =========================================================================
 const PORT = process.env.PORT || 3000;
 http.listen(PORT, () => {
-    console.log(`Server listening on port ${PORT}`);
+    console.log(`Server listening on port ${PORT} (Nightcrawler HUD + /api/nightcrawler active)`);
     autoAttachLiveChatOnBoot();
 });
