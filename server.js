@@ -67,7 +67,7 @@ function normalizeAppName(rawName, fallback = 'DoorDash') {
     if (cleaned.includes('doordash') || cleaned === 'dd') return 'DoorDash';
     if (cleaned.includes('uber') || cleaned === 'ue') return 'Uber Eats';
     if (cleaned.includes('instacart') || cleaned === 'ic') return 'Instacart';
-    if (cleaned.includes('flex') || cleaned.includes('amazon')) return 'Amazon Flex';
+    if (cleaned.includes('flex') || cleaned === 'amazon') return 'Amazon Flex';
     if (cleaned.includes('shipt')) return 'Shipt';
     if (cleaned.includes('roadie')) return 'Roadie';
     return fallback;
@@ -384,7 +384,7 @@ function buildCanonicalToteboardResponse(stats, trackerPayload) {
     const giftedList = tracker.leaderboards && Array.isArray(tracker.leaderboards.gifted)
         ? tracker.leaderboards.gifted
         : null;
-    const giftedSum = giftedList
+    const giftedSum = giftedList && giftedList.length > 0
         ? giftedList.reduce((sum, row) => sum + (parseInt(row && row.total, 10) || 0), 0)
         : null;
 
@@ -1384,7 +1384,14 @@ app.post('/api/donations/shortcut', async (req, res) => {
             return res.status(400).json({ error: 'Invalid tip amount' });
         }
 
-        cachedShiftStats.grand_total = (parseFloat(cachedShiftStats.grand_total || 0) + tipAmount).toFixed(2);
+        await enqueueDropboxMutation(async () => {
+            const latest = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
+            latest.grand_total = (parseFloat(latest.grand_total || 0) + tipAmount).toFixed(2);
+            latest.lastUpdated = new Date().toISOString();
+            cachedShiftStats = latest;
+            await uploadToDropbox('shift_stats.json', JSON.stringify(latest, null, 2));
+        });
+
         const updatedPayload = await ytTracker.recordShortcutTip({
             amount: tipAmount,
             donor: donor || 'Supporter'
@@ -1517,6 +1524,15 @@ app.post('/api/toteboard/add-donation', async (req, res) => {
                 amount: count,
                 donor: donor || 'Supporter',
                 giftedCount: parseInt(giftedCount || 0, 10) || 0
+            });
+            await enqueueDropboxMutation(async () => {
+                const latest = { ...getDefaultStats(), ...(await getShiftStatsFromDropbox()) };
+                const nextMembers = Math.max(0, Math.round((latest.members || 0) + count));
+                toteboardState.members = nextMembers;
+                latest.members = nextMembers;
+                latest.lastUpdated = new Date().toISOString();
+                cachedShiftStats = latest;
+                await uploadToDropbox('shift_stats.json', JSON.stringify(latest, null, 2));
             });
             return res.json({ status: 'success', data: cachedShiftStats, toteboard: payload });
         }
