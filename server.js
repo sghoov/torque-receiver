@@ -1874,7 +1874,7 @@ async function parseCallWithGemini(rawText, gps) {
         const model = genAI.getGenerativeModel({ model: GEMINI_MODEL_NAME });
         const result = await Promise.race([
             model.generateContent(prompt),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Gemini timeout')), 3500))
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Gemini timeout')), 9500))
         ]);
         const text = result?.response?.text?.() || '';
         const match = text.match(/\{[\s\S]*\}/);
