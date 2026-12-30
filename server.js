@@ -42,6 +42,7 @@ const SHOP_CONTROL_KEY = process.env.SHOP_CONTROL_KEY || '';
 const NC_WEBHOOK_TOKEN = process.env.NC_WEBHOOK_TOKEN || '';
 const YOUTUBE_CHANNEL_ID = process.env.YOUTUBE_CHANNEL_ID || 'UCVj0qbUz2NhcZrZ5VmnbiyQ';
 const GEMINI_MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+const DEFAULT_MAP_ZOOM = 12;
 
 // Serialize all shift_stats / Dropbox mutations to prevent lost offer_history entries
 let dropboxMutationQueue = Promise.resolve();
@@ -1983,8 +1984,8 @@ app.post('/api/nightcrawler/respond', async (req, res) => {
         const body = req.body || {};
         if (body.clear === true) {
             nightcrawlerState.activeCall = null;
-            io.emit('nightcrawler_update', { activeCall: null });
-            return res.json({ ok: true, activeCall: null });
+            io.emit('nightcrawler_update', { activeCall: null, zoom: DEFAULT_MAP_ZOOM });
+            return res.json({ ok: true, activeCall: null, zoom: DEFAULT_MAP_ZOOM });
         }
 
         const gps = getCruisingGpsPayload();
@@ -2013,8 +2014,8 @@ app.post('/api/nightcrawler/respond', async (req, res) => {
         call.mapUrl = buildStaticRadarSvg(gps, targetCoords, call);
 
         nightcrawlerState.activeCall = call;
-        io.emit('nightcrawler_update', { activeCall: call });
-        return res.json({ ok: true, activeCall: call });
+        io.emit('nightcrawler_update', { activeCall: call, zoom: DEFAULT_MAP_ZOOM });
+        return res.json({ ok: true, activeCall: call, zoom: DEFAULT_MAP_ZOOM });
     } catch (err) {
         console.error('[Nightcrawler Respond Error]:', err.message || err);
         return res.status(500).json({ ok: false, error: 'Failed to process response update' });
@@ -2232,13 +2233,14 @@ function getCruisingGpsPayload() {
         lat: currentLat,
         lon: currentLon,
         heading: currentHeading,
-        speedMph: currentSpeedMph
+        speedMph: currentSpeedMph,
+        zoom: DEFAULT_MAP_ZOOM
     };
 }
 
 function bindNightcrawlerSocket(socket) {
     socket.on('nightcrawler_request_state', () => {
-        socket.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall });
+        socket.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall, zoom: DEFAULT_MAP_ZOOM });
         socket.emit('chp_feed', nightcrawlerState.chpFeed);
         socket.emit('nws_feed', nightcrawlerState.nwsFeed);
         socket.emit('usgs_feed', nightcrawlerState.usgsFeed);
@@ -2266,19 +2268,19 @@ function bindNightcrawlerSocket(socket) {
             time: String(payload.time || '').slice(0, 20),
             status: payload.status === 'ON_SCENE' ? 'ON_SCENE' : 'EN_ROUTE'
         };
-        io.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall });
+        io.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall, zoom: DEFAULT_MAP_ZOOM });
     });
 
     socket.on('nightcrawler_status', (payload = {}) => {
         if (!nightcrawlerState.activeCall) return;
         nightcrawlerState.activeCall.status =
             payload.status === 'ON_SCENE' ? 'ON_SCENE' : 'EN_ROUTE';
-        io.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall });
+        io.emit('nightcrawler_update', { activeCall: nightcrawlerState.activeCall, zoom: DEFAULT_MAP_ZOOM });
     });
 
     socket.on('nightcrawler_clear', () => {
         nightcrawlerState.activeCall = null;
-        io.emit('nightcrawler_update', { activeCall: null });
+        io.emit('nightcrawler_update', { activeCall: null, zoom: DEFAULT_MAP_ZOOM });
     });
 }
 
@@ -2289,6 +2291,7 @@ io.on('connection', (socket) => {
 app.get('/api/nightcrawler', (req, res) => {
     res.json({
         ok: true,
+        defaultZoom: DEFAULT_MAP_ZOOM,
         activeCall: nightcrawlerState.activeCall,
         chpFeedCount: nightcrawlerState.chpFeed.length,
         chpFeed: nightcrawlerState.chpFeed,
